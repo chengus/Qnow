@@ -1,0 +1,16 @@
+[project]
+name = "qnow"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "huggingface-hub>=2.6.0",
+    "mlx>=0.32.5",
+    "mlx-lm>=0.32.2",
+    "safetensors>=0.8.0",
+    "tiktoken>=0.14.0",
+]
+
+[tool.uv.sources]
+mlx-lm = { git = "https://github.com/ml-explore/mlx-lm.git" }
