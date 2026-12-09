@@ -28,7 +28,7 @@
 
 **Tasks:**
 - [x] 1. **Verify model download:** Confirm `model-00001-of-00007.safetensors` through `model-00007-of-00007.safetensors` and `model-mtp.safetensors` are all present in `/Users/lucentlu/models/Qwen4-35B-A3B-MLX-4bit/`.
-- [x] 2. **Zero-RAM metadata audit (`scripts/inspect_model.py`):** Parse `config.json` and `model.safetensors.index.json` (plus safetensors headers only) to compute exact sizes for:
+- [x] 2. **Zero-RAM metadata audit (`scripts/phase0/inspect_model.py`):** Parse `config.json` and `model.safetensors.index.json` (plus safetensors headers only) to compute exact sizes for:
    * Always-on text backbone (embeddings, LM head, DeltaNet/attention, shared experts, routers, hyper-connections).
    * PLE / Engram n-gram tables (determine whether they fit in RAM or should also be SSD-paged).
    * Routed MoE experts (`switch_mlp`: confirm `1.8125 MiB/expert`).
@@ -48,18 +48,18 @@
 **Goal:** Get `Qwen4-35B-A3B-MLX-4bit` generating coherent text on the 16 GB M1 Pro strictly inside a configurable **3–12 GB RAM cap** with **0 swap growth** using simple baseline caching (`LRU` / `LRFU`).
 
 **Tasks:**
-- [x] 1. **One-time repacker (`scripts/repack_experts.py`):**
+- [x] 1. **One-time repacker (`scripts/phase1/repack_experts.py`):**
    * Stream through the safetensors shards layer-by-layer (never loading the full model) and write routed expert tensors (`model.layers.*.mlp.switch_mlp.*` plus `mtp.layers.0.mlp.switch_mlp.*`) into a contiguous, 4 KB page-aligned per-layer binary store + compact offset index.
    * Result: Any `(layer, expert_id)` across all 40 main layers + 1 MTP layer is fetched in a **single `pread()` syscall** (`1.8125 MiB`).
    * *(Run once to minimize SSD writes per `SSD.md`.)*
 - [x] 2. **Lazy backbone loader (`qnow/loader.py`):**
    * Load non-expert text weights into MLX unified memory, skipping `vision_tower` and `switch_mlp` routed weights.
-- [ ] 3. **Batch-ready drop-in `SparseMoeBlock` + Fixed Slot Bank (`qnow/cache.py`, `qnow/moe_block.py`):**
+- [x] 3. **Batch-ready drop-in `SparseMoeBlock` + Fixed Slot Bank (`qnow/cache.py`, `qnow/moe_block.py`):**
    * Pre-allocate a fixed-size unified-memory slot bank (reused in place—no dynamic growth).
    * Design `cache.py` and `moe_block.py` from day 1 to accept **`T >= 1` tokens**, deduplicating the **union** of cache-missed experts per layer into batched `pread()` calls (supports prompt prefill immediately and MTP verification in Phase 4 without a rewrite).
    * Implement pluggable eviction policies starting with **LRU** and **LRFU**.
    * On router `top_8` selection: slice hits directly from the slot bank; fetch misses via `pread()` into evicted slots and run `mx.quantized_matmul`.
-- [ ] 4. **Baseline benchmark (`scripts/bench_baseline.py`):**
+- [x] 4. **Baseline benchmark (`scripts/phase1/bench_baseline.py`):**
    * Measure wall-clock **tok/s**, **cache hit rate**, **average `pread()` latency per expert**, **RSS / Metal wired memory**, and **macOS swap delta**.
 
 **Exit Gate:** Coherent generation on M1 Pro respecting the configured `--ram-budget` (tested at both low ~4 GB and high ~10 GB ceilings), swap delta $\approx 0$, and reproducible LRU/LRFU baseline numbers.
@@ -71,7 +71,7 @@
 **Goal:** Measure the **theoretical ceiling (Belady's OPT)**, **zero-shot prefetch recall**, and **MTP multi-token amortization** offline before spending time training predictors.
 
 **Tasks:**
-- [ ] 1. **Trace collector (`scripts/collect_traces.py`):**
+- [ ] 1. **Trace collector (`scripts/phase2/collect_traces.py`):**
    * Run the Phase 1 runtime across a diverse prompt suite (~50k–200k tokens: Python/C++ code, technical chat, `<think>` math reasoning, long prose).
    * Log compact routing traces (`top_8_ids` as `uint8`, `top_8_weights` as `float16` $\approx$ 64 MB total—SSD-safe).
    * For prefetch training data, either subsample `int8`-quantized hidden states $h_L$ (1 in 4–8 tokens) or stream them directly into an in-memory training buffer so raw hidden states don't hammer the SSD.
@@ -158,10 +158,13 @@ Qnow/
 ├── SSD.md
 ├── PLAN.md
 ├── scripts/
-│   ├── inspect_model.py        # Phase 0: zero-RAM config + safetensors header audit
-│   ├── repack_experts.py       # Phase 1: one-time page-aligned expert packer
-│   ├── collect_traces.py       # Phase 2: lightweight routing + hidden-state logger
-│   └── bench.py                # End-to-end tok/s, hit-rate, RSS, swap benchmarks
+│   ├── phase0/
+│   │   └── inspect_model.py    # Phase 0: zero-RAM config + safetensors header audit
+│   ├── phase1/
+│   │   ├── repack_experts.py   # Phase 1: one-time page-aligned expert packer
+│   │   └── bench_baseline.py   # Phase 1: LRU/LRFU tok/s, hit-rate, RSS, swap benchmark
+│   └── phase2/
+│       └── collect_traces.py   # Phase 2: lightweight routing + hidden-state logger
 ├── qnow/
 │   ├── loader.py               # Lazy MLX backbone loader (skips vision & routed experts)
 │   ├── cache.py                # Fixed-size slot bank + LRU / LRFU / Learned eviction

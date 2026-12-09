@@ -1,6 +1,6 @@
 # Qnow Phase 0 Audit & Dynamic RAM Budget
 
-Generated and verified via [`scripts/inspect_model.py`](scripts/inspect_model.py) (zero-RAM metadata audit of `/Users/lucentlu/models/Qwen4-35B-A3B-MLX-4bit`).
+Generated and verified via [`scripts/phase0/inspect_model.py`](scripts/phase0/inspect_model.py) (zero-RAM metadata audit of `/Users/lucentlu/models/Qwen4-35B-A3B-MLX-4bit`).
 
 - **Index integrity:** `PASS` — exact 1:1 match between `model.safetensors.index.json` (`3,259` tensors, `35,441,894,008` B) and all 9 `.safetensors` headers (`0` missing, `0` extra, `0` duplicates).
 - **Quantization overrides (`config.json`):** default 4-bit affine (`group_size=64`), plus `625` × 8-bit, `210` × 4-bit, and `41` × 5-bit overrides (`40` main + `1` MTP `switch_mlp.down_proj`).

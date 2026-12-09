@@ -1,0 +1,485 @@
+"""Fixed-size Expert Slot Bank & pluggable eviction policies (Phase 1 #3).
+
+Reads 4 KB page-aligned routed experts from the repacked per-layer binary store
+via read-only `os.pread()` (1 syscall = 1.8125 MiB per expert), with strict
+per-layer slot caps so unified memory stays bounded and macOS swap stays flat.
+
+Supports:
+- Batch-ready `T >= 1` token lookups (deduplicates unique experts per layer)
+- Chunked streaming when prompt prefill touches more unique experts than slots
+- Pluggable eviction policies: LRU and LRFU (extensible to Phase 3 learned policy)
+- Uniform or non-uniform per-layer slot quotas (ready for Phase 2/3 budgeting)
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import sys
+import time
+from typing import Any, Iterator
+
+import mlx.core as mx
+
+
+MIB = 1024**2
+GIB = 1024**3
+
+_DTYPE_MAP: dict[str, mx.Dtype] = {
+    "U32": mx.uint32,
+    "BF16": mx.bfloat16,
+    "F16": mx.float16,
+    "F32": mx.float32,
+    "U8": mx.uint8,
+}
+
+
+@dataclass(slots=True)
+class ExpertWeights:
+    """The 9 quantized MLX tensors for a single routed MoE expert (1.8125 MiB)."""
+
+    gate_w: mx.array
+    gate_s: mx.array
+    gate_b: mx.array
+    up_w: mx.array
+    up_s: mx.array
+    up_b: mx.array
+    down_w: mx.array
+    down_s: mx.array
+    down_b: mx.array
+
+    @classmethod
+    def from_blob(cls, blob: bytes, layout: list[dict[str, Any]]) -> ExpertWeights:
+        mv = memoryview(blob)
+        arrays: dict[str, mx.array] = {}
+        for item in layout:
+            off = item["offset"]
+            nbytes = item["nbytes"]
+            dtype = _DTYPE_MAP[item["dtype"]]
+            shape = tuple(item["shape"])
+            arr = mx.array(mv[off : off + nbytes], dtype=mx.uint8).view(dtype).reshape(shape)
+            arrays[item["name"]] = arr
+        return cls(
+            gate_w=arrays["gate_proj.weight"],
+            gate_s=arrays["gate_proj.scales"],
+            gate_b=arrays["gate_proj.biases"],
+            up_w=arrays["up_proj.weight"],
+            up_s=arrays["up_proj.scales"],
+            up_b=arrays["up_proj.biases"],
+            down_w=arrays["down_proj.weight"],
+            down_s=arrays["down_proj.scales"],
+            down_b=arrays["down_proj.biases"],
+        )
+
+
+# ---------------------------------------------------------------------------
+# Pluggable Eviction Policies
+# ---------------------------------------------------------------------------
+
+
+class EvictionPolicy(ABC):
+    """Interface for per-layer expert cache eviction policies."""
+
+    @abstractmethod
+    def on_access(self, expert_id: int) -> None:
+        """Record a cache hit or insertion for `expert_id`."""
+
+    @abstractmethod
+    def select_victim(self, pinned: set[int]) -> int:
+        """Return the cached `expert_id` to evict (excluding `pinned`)."""
+
+    @abstractmethod
+    def remove(self, expert_id: int) -> None:
+        """Remove `expert_id` from policy tracking after eviction."""
+
+    @abstractmethod
+    def clear(self) -> None:
+        """Reset all policy state."""
+
+
+class LRUPolicy(EvictionPolicy):
+    """Least Recently Used eviction policy (O(1) access and eviction)."""
+
+    def __init__(self) -> None:
+        self._order: OrderedDict[int, None] = OrderedDict()
+
+    def on_access(self, expert_id: int) -> None:
+        if expert_id in self._order:
+            self._order.move_to_end(expert_id)
+        else:
+            self._order[expert_id] = None
+
+    def select_victim(self, pinned: set[int]) -> int:
+        for eid in self._order:
+            if eid not in pinned:
+                return eid
+        raise RuntimeError("All cached slots are pinned; cannot select an eviction victim.")
+
+    def remove(self, expert_id: int) -> None:
+        self._order.pop(expert_id, None)
+
+    def clear(self) -> None:
+        self._order.clear()
+
+
+class LRFUPolicy(EvictionPolicy):
+    """Least Recently / Frequently Used (CRF) eviction policy.
+
+    Score update on access at logical clock `t`:
+        C_e(t) = C_e(t_last) * (0.5 ** (decay_lambda * (t - t_last))) + 1.0
+    Smaller `decay_lambda` behaves more like LFU; larger behaves more like LRU.
+    """
+
+    def __init__(self, decay_lambda: float = 0.01) -> None:
+        self.decay_lambda = float(decay_lambda)
+        self._clock: int = 0
+        # expert_id -> (crf_score, last_access_clock)
+        self._entries: dict[int, tuple[float, int]] = {}
+
+    def _decayed(self, score: float, last_t: int) -> float:
+        dt = self._clock - last_t
+        if dt <= 0:
+            return score
+        return score * math.pow(0.5, self.decay_lambda * dt)
+
+    def on_access(self, expert_id: int) -> None:
+        self._clock += 1
+        prev = self._entries.get(expert_id)
+        if prev is None:
+            self._entries[expert_id] = (1.0, self._clock)
+        else:
+            self._entries[expert_id] = (self._decayed(prev[0], prev[1]) + 1.0, self._clock)
+
+    def select_victim(self, pinned: set[int]) -> int:
+        victim: int | None = None
+        min_score = float("inf")
+        for eid, (score, last_t) in self._entries.items():
+            if eid in pinned:
+                continue
+            cur = self._decayed(score, last_t)
+            if cur < min_score:
+                min_score = cur
+                victim = eid
+        if victim is None:
+            raise RuntimeError("All cached slots are pinned; cannot select an eviction victim.")
+        return victim
+
+    def remove(self, expert_id: int) -> None:
+        self._entries.pop(expert_id, None)
+
+    def clear(self) -> None:
+        self._clock = 0
+        self._entries.clear()
+
+
+def make_policy(name: str, *, lrfu_lambda: float = 0.01) -> EvictionPolicy:
+    low = name.strip().lower()
+    if low == "lru":
+        return LRUPolicy()
+    if low == "lrfu":
+        return LRFUPolicy(decay_lambda=lrfu_lambda)
+    raise ValueError(f"Unknown eviction policy {name!r}. Choose 'lru' or 'lrfu'.")
+
+
+# ---------------------------------------------------------------------------
+# Read-Only Repacked Expert Store
+# ---------------------------------------------------------------------------
+
+
+class ExpertStore:
+    """Read-only `os.pread()` reader over the repacked per-layer `.bin` files."""
+
+    def __init__(
+        self,
+        experts_dir: str | Path,
+        *,
+        io_threads: int = 4,
+        no_os_cache: bool = True,
+    ) -> None:
+        self.experts_dir = Path(experts_dir)
+        self.no_os_cache = no_os_cache
+        index_path = self.experts_dir / "index.json"
+        if not index_path.exists():
+            raise FileNotFoundError(
+                f"Repacked expert index not found at {index_path}. "
+                "Run `uv run python scripts/phase1/repack_experts.py` first."
+            )
+        self.index: dict[str, Any] = json.loads(index_path.read_text(encoding="utf-8"))
+        self.expert_bytes: int = int(self.index["expert_bytes"])
+        self.num_experts_per_layer: int = int(self.index["num_experts_per_layer"])
+        self.layout: list[dict[str, Any]] = self.index["expert_layout"]
+        self.quantization: dict[str, dict[str, Any]] = self.index["quantization"]
+
+        self._fds: dict[str, int] = {}
+        f_nocache = getattr(fcntl, "F_NOCACHE", 48) if sys.platform == "darwin" else None
+        for layer_key, meta in self.index["layers"].items():
+            bin_path = self.experts_dir / meta["file"]
+            if not bin_path.exists():
+                raise FileNotFoundError(f"Missing repacked layer file: {bin_path}")
+            fd = os.open(bin_path, os.O_RDONLY)
+            if no_os_cache and f_nocache is not None:
+                try:
+                    fcntl.fcntl(fd, f_nocache, 1)
+                except OSError:
+                    pass
+            self._fds[layer_key] = fd
+
+        self._io_threads = max(1, int(io_threads))
+        self._pool: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(max_workers=self._io_threads) if self._io_threads > 1 else None
+        )
+
+    @property
+    def layer_keys(self) -> list[str]:
+        return list(self._fds.keys())
+
+    def pread_raw(self, layer_key: str, expert_id: int) -> bytes:
+        fd = self._fds[layer_key]
+        blob = os.pread(fd, self.expert_bytes, expert_id * self.expert_bytes)
+        if len(blob) != self.expert_bytes:
+            raise IOError(
+                f"Short pread on layer={layer_key} expert={expert_id}: "
+                f"{len(blob)} != {self.expert_bytes}"
+            )
+        return blob
+
+    def pread_batch(self, layer_key: str, expert_ids: list[int]) -> dict[int, bytes]:
+        if not expert_ids:
+            return {}
+        if len(expert_ids) == 1 or self._pool is None:
+            return {eid: self.pread_raw(layer_key, eid) for eid in expert_ids}
+        futures = {eid: self._pool.submit(self.pread_raw, layer_key, eid) for eid in expert_ids}
+        return {eid: fut.result() for eid, fut in futures.items()}
+
+    def close(self) -> None:
+        if self._pool is not None:
+            self._pool.shutdown(wait=False)
+            self._pool = None
+        for fd in self._fds.values():
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self._fds.clear()
+
+    def __del__(self) -> None:
+        self.close()
+
+
+# ---------------------------------------------------------------------------
+# Fixed-Size Expert Slot Bank
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class CacheStats:
+    hits: int = 0
+    misses: int = 0
+    bytes_read: int = 0
+    pread_calls: int = 0
+    pread_seconds: float = 0.0
+    per_layer_hits: dict[str, int] = field(default_factory=dict)
+    per_layer_misses: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def total_lookups(self) -> int:
+        return self.hits + self.misses
+
+    @property
+    def hit_rate(self) -> float:
+        total = self.total_lookups
+        return (self.hits / total) if total > 0 else 0.0
+
+    @property
+    def avg_pread_ms(self) -> float:
+        return (1000.0 * self.pread_seconds / self.pread_calls) if self.pread_calls > 0 else 0.0
+
+    def reset(self) -> None:
+        self.hits = 0
+        self.misses = 0
+        self.bytes_read = 0
+        self.pread_calls = 0
+        self.pread_seconds = 0.0
+        self.per_layer_hits.clear()
+        self.per_layer_misses.clear()
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "hits": self.hits,
+            "misses": self.misses,
+            "hit_rate_pct": round(100.0 * self.hit_rate, 2),
+            "pread_calls": self.pread_calls,
+            "ssd_read_mib": round(self.bytes_read / MIB, 2),
+            "pread_seconds": round(self.pread_seconds, 3),
+            "avg_pread_ms": round(self.avg_pread_ms, 3),
+        }
+
+
+def compute_slots_per_layer(
+    ram_budget_gib: float,
+    *,
+    num_layers: int = 40,
+    expert_bytes: int = 1_900_544,
+    backbone_gib: float = 2.82,
+    kv_state_gib: float = 0.24,
+    runtime_gib: float = 0.25,
+    min_slots_per_layer: int = 8,
+) -> int:
+    """Compute uniform per-layer slot count that stays inside `ram_budget_gib`."""
+    avail_gib = ram_budget_gib - backbone_gib - kv_state_gib - runtime_gib
+    if avail_gib <= 0:
+        return min_slots_per_layer
+    avail_bytes = int(avail_gib * GIB)
+    slots = avail_bytes // (num_layers * expert_bytes)
+    return max(min_slots_per_layer, min(256, slots))
+
+
+class ExpertSlotBank:
+    """Fixed-capacity per-layer unified-memory cache for routed MoE experts."""
+
+    def __init__(
+        self,
+        store: ExpertStore,
+        *,
+        slots_per_layer: int | None = None,
+        per_layer_slots: dict[str, int] | None = None,
+        ram_budget_gib: float = 6.0,
+        policy: str = "lru",
+        lrfu_lambda: float = 0.01,
+        layer_keys: list[str] | None = None,
+    ) -> None:
+        self.store = store
+        self.policy_name = policy
+        self.lrfu_lambda = lrfu_lambda
+        keys = layer_keys if layer_keys is not None else [k for k in store.layer_keys if not k.startswith("mtp.")]
+
+        if per_layer_slots is not None:
+            self.capacities: dict[str, int] = {k: max(8, int(per_layer_slots[k])) for k in keys}
+        else:
+            if slots_per_layer is None:
+                slots_per_layer = compute_slots_per_layer(
+                    ram_budget_gib,
+                    num_layers=len(keys),
+                    expert_bytes=store.expert_bytes,
+                )
+            cap = max(8, min(store.num_experts_per_layer, int(slots_per_layer)))
+            self.capacities = {k: cap for k in keys}
+
+        # Fixed-capacity per-layer tables: expert_id -> ExpertWeights
+        self._slots: dict[str, dict[int, ExpertWeights]] = {k: {} for k in keys}
+        self._policies: dict[str, EvictionPolicy] = {
+            k: make_policy(policy, lrfu_lambda=lrfu_lambda) for k in keys
+        }
+        self.stats = CacheStats()
+
+    @property
+    def total_capacity_slots(self) -> int:
+        return sum(self.capacities.values())
+
+    @property
+    def total_capacity_bytes(self) -> int:
+        return self.total_capacity_slots * self.store.expert_bytes
+
+    @property
+    def resident_slots(self) -> int:
+        return sum(len(d) for d in self._slots.values())
+
+    @property
+    def resident_bytes(self) -> int:
+        return self.resident_slots * self.store.expert_bytes
+
+    def _insert(self, layer_key: str, expert_id: int, weights: ExpertWeights, pinned: set[int]) -> None:
+        table = self._slots[layer_key]
+        pol = self._policies[layer_key]
+        cap = self.capacities[layer_key]
+
+        if expert_id not in table and len(table) >= cap:
+            victim = pol.select_victim(pinned)
+            del table[victim]
+            pol.remove(victim)
+
+        table[expert_id] = weights
+        pol.on_access(expert_id)
+
+    def fetch_chunks(
+        self, layer_key: str, unique_expert_ids: list[int]
+    ) -> Iterator[dict[int, ExpertWeights]]:
+        """Yield dicts of `{expert_id: ExpertWeights}` covering all `unique_expert_ids`.
+
+        - Common decode / MTP path (`len(unique_expert_ids) <= capacity`):
+          Pins all hits, fetches all misses in one batched `pread()`, inserts them
+          into evicted slots, and yields a single dict containing every expert.
+        - Long prompt prefill path (`len(unique_expert_ids) > capacity`):
+          First yields all already-cached hits (0 SSD reads), then streams misses
+          in chunks of `capacity` so slot memory never exceeds the configured cap.
+        """
+        table = self._slots[layer_key]
+        pol = self._policies[layer_key]
+        cap = self.capacities[layer_key]
+
+        hits: list[int] = []
+        misses: list[int] = []
+        for eid in unique_expert_ids:
+            if eid in table:
+                hits.append(eid)
+            else:
+                misses.append(eid)
+
+        # Update stats
+        n_hits, n_misses = len(hits), len(misses)
+        self.stats.hits += n_hits
+        self.stats.misses += n_misses
+        self.stats.per_layer_hits[layer_key] = self.stats.per_layer_hits.get(layer_key, 0) + n_hits
+        self.stats.per_layer_misses[layer_key] = self.stats.per_layer_misses.get(layer_key, 0) + n_misses
+
+        # Touch hits immediately
+        for eid in hits:
+            pol.on_access(eid)
+
+        # Fast path: entire working set fits in this layer's slot bank
+        if len(unique_expert_ids) <= cap:
+            pinned = set(unique_expert_ids)
+            if misses:
+                t0 = time.perf_counter()
+                raw_blobs = self.store.pread_batch(layer_key, misses)
+                dt = time.perf_counter() - t0
+                self.stats.pread_calls += len(misses)
+                self.stats.bytes_read += len(misses) * self.store.expert_bytes
+                self.stats.pread_seconds += dt
+                for eid in misses:
+                    ew = ExpertWeights.from_blob(raw_blobs[eid], self.store.layout)
+                    self._insert(layer_key, eid, ew, pinned)
+            yield {eid: table[eid] for eid in unique_expert_ids}
+            return
+
+        # Prefill chunked path: serve all hits first before evicting any of them
+        if hits:
+            yield {eid: table[eid] for eid in hits}
+
+        for start in range(0, len(misses), cap):
+            chunk = misses[start : start + cap]
+            pinned = set(chunk)
+            t0 = time.perf_counter()
+            raw_blobs = self.store.pread_batch(layer_key, chunk)
+            dt = time.perf_counter() - t0
+            self.stats.pread_calls += len(chunk)
+            self.stats.bytes_read += len(chunk) * self.store.expert_bytes
+            self.stats.pread_seconds += dt
+            for eid in chunk:
+                ew = ExpertWeights.from_blob(raw_blobs[eid], self.store.layout)
+                self._insert(layer_key, eid, ew, pinned)
+            yield {eid: table[eid] for eid in chunk}
+
+    def clear(self) -> None:
+        for d in self._slots.values():
+            d.clear()
+        for pol in self._policies.values():
+            pol.clear()
+        self.stats.reset()
