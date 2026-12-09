@@ -48,7 +48,7 @@
 **Goal:** Get `Qwen4-35B-A3B-MLX-4bit` generating coherent text on the 16 GB M1 Pro strictly inside a configurable **3–12 GB RAM cap** with **0 swap growth** using simple baseline caching (`LRU` / `LRFU`).
 
 **Tasks:**
-- [ ] 1. **One-time repacker (`scripts/repack_experts.py`):**
+- [x] 1. **One-time repacker (`scripts/repack_experts.py`):**
    * Stream through the safetensors shards layer-by-layer (never loading the full model) and write routed expert tensors (`model.layers.*.mlp.switch_mlp.*` plus `mtp.layers.0.mlp.switch_mlp.*`) into a contiguous, 4 KB page-aligned per-layer binary store + compact offset index.
    * Result: Any `(layer, expert_id)` across all 40 main layers + 1 MTP layer is fetched in a **single `pread()` syscall** (`1.8125 MiB`).
    * *(Run once to minimize SSD writes per `SSD.md`.)*
