@@ -52,7 +52,7 @@
    * Stream through the safetensors shards layer-by-layer (never loading the full model) and write routed expert tensors (`model.layers.*.mlp.switch_mlp.*` plus `mtp.layers.0.mlp.switch_mlp.*`) into a contiguous, 4 KB page-aligned per-layer binary store + compact offset index.
    * Result: Any `(layer, expert_id)` across all 40 main layers + 1 MTP layer is fetched in a **single `pread()` syscall** (`1.8125 MiB`).
    * *(Run once to minimize SSD writes per `SSD.md`.)*
-- [ ] 2. **Lazy backbone loader (`qnow/loader.py`):**
+- [x] 2. **Lazy backbone loader (`qnow/loader.py`):**
    * Load non-expert text weights into MLX unified memory, skipping `vision_tower` and `switch_mlp` routed weights.
 - [ ] 3. **Batch-ready drop-in `SparseMoeBlock` + Fixed Slot Bank (`qnow/cache.py`, `qnow/moe_block.py`):**
    * Pre-allocate a fixed-size unified-memory slot bank (reused in place—no dynamic growth).
