@@ -99,3 +99,25 @@ Raw metrics: [`artifacts/phase4_opt_6g_nocache.json`](../artifacts/phase4_opt_6g
 - **Prefetch now gives a huge `k=0` win:** `5_plus_prefetch_async_k0` jumped from `4.25 → 5.88 tok/s` (**+20.5% over no-prefetch `4.88 tok/s`**), with `wait_seconds` dropping `2.03s → 0.55s`.
 - **`--allow-os-cache` vs `F_NOCACHE=1`:** `--allow-os-cache` boosts `k=0` decode to **`6.51–6.53 tok/s`** (`4_learned_evict_k0` / `3_s3fifo_k0_nonuniform`), while `F_NOCACHE=1` remains fastest for Live MTP (`6.88` vs `5.07 tok/s`) by avoiding OS page-cache memory pressure.
 
+---
+
+## 6. Phase 4 v3 Results (`LayerSlotBank` + `mx.compile` Backbone + Restored 1-Layer MTP Refresh)
+
+Raw metrics: [`artifacts/phase4_v3_6g.json`](../artifacts/phase4_v3_6g.json) (`6.0 GiB` Balanced tier, `F_NOCACHE=1`, `io_threads=8`, `128` tokens, **100% bit-exact greedy parity** across all 7 runs):
+
+| Configuration (`6.0 GiB`, `F_NOCACHE=1`) | Phase 4 v1 | Phase 4 v2 (opt) | **Phase 4 v3** | vs. Phase 1 LRU (`3.94`) | Hit Rate | Demand SSD (MiB/t) | Swap Delta |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `1_lru_k0_uniform` | 3.94 | 4.74 | **5.33 tok/s** | +35.3% | 72.44% | 159.87 | +307.6 MiB |
+| `2_lrfu_k0_nonuniform` | 4.59 | 5.30 | **4.98 tok/s** | +26.4% | 74.75% | 146.44 | -85.5 MiB |
+| `3_s3fifo_k0_nonuniform` | 3.50 | 5.04 | **4.84 tok/s** | +22.8% | 74.73% | 146.57 | +362.4 MiB |
+| `4_learned_evict_k0` | 4.29 | 4.88 | **4.62 tok/s** | +17.3% | 76.35% | 137.15 | +58.8 MiB |
+| `5_plus_prefetch_async_k0` | 4.25 | 5.88 | **5.89 tok/s** | +49.5% | **82.74%** | **100.12** | +139.0 MiB |
+| **`6_live_mtp_k3_learned`** | 6.00 | 6.88 | **`6.91 tok/s`** | **+75.4%** | 70.34% | 164.77 | **-93.0 MiB** |
+| `7_full_mtp_k3_prefetch` | 5.20 | 5.81 | **6.28 tok/s** | +59.4% | 76.74% | 129.26 | -242.8 MiB |
+
+**Phase 4 v3 Highlights:**
+- **All-time high:** **`6.91 tok/s`** (`6_live_mtp_k3_learned`, **+75.4%** over Phase 1 LRU `3.94 tok/s`) with `5.49 GiB` MLX active memory and negative swap delta (`-93.0 MiB`).
+- **MTP acceptance restored:** `77.39%` draft acceptance (`89 / 115` drafted tokens, **`3.28` tok/step**, `39` verify steps, `rollback_seconds = 1.07s`, `avg_pread_ms = 0.373 ms`).
+- **Compiled backbone & prefetch wins:** `compile_backbone_ops()` lifted `1_lru_k0_uniform` (`4.74 → 5.33 tok/s`, `+12.4%`) and `7_full_mtp_k3_prefetch` (`5.81 → 6.28 tok/s`, `+8.1%`); `5_plus_prefetch_async_k0` delivers `+27.5%` over no-prefetch at `k=0` (`4.62 → 5.89 tok/s`, `wait_seconds = 0.55s`).
+
+

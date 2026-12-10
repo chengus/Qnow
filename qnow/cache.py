@@ -108,7 +108,7 @@ def _blobs_to_stacked_tensors(
 
 
 class LayerSlotBank:
-    """Contiguous stacked MLX slot bank for one MoE layer (enables fused `mx.gather_qmm`)."""
+    """Pre-allocated contiguous MLX slot bank for one MoE layer (zero per-step `mx.stack` churn)."""
 
     def __init__(self, capacity: int, layout: list[dict[str, Any]]) -> None:
         self.capacity = int(capacity)
@@ -116,7 +116,6 @@ class LayerSlotBank:
         self.slot_to_eid: list[int | None] = [None] * self.capacity
         self.free_slots: list[int] = list(range(self.capacity - 1, -1, -1))
 
-        # Pre-allocate fixed-size contiguous stacked tensors [cap, ...]
         meta = {item["name"]: (_DTYPE_MAP[item["dtype"]], tuple(item["shape"])) for item in layout}
         def _alloc(name: str) -> mx.array:
             dt, sh = meta[name]
@@ -137,7 +136,7 @@ class LayerSlotBank:
         return len(self.eid_to_slot)
 
     def scatter_batch(self, slot_indices: list[int], stacked: dict[str, mx.array]) -> None:
-        """Write `M` stacked experts into `slot_indices` in one vectorized MLX update."""
+        """Write `M` stacked experts into `slot_indices` in place."""
         idx = mx.array(slot_indices, dtype=mx.uint32)
         self.gate_w[idx] = stacked["gate_proj.weight"]
         self.gate_s[idx] = stacked["gate_proj.scales"]
@@ -758,13 +757,7 @@ class ExpertSlotBank:
         *,
         on_eviction_needed: Callable[[], np.ndarray | None] | None = None,
     ) -> Iterator[tuple[LayerSlotBank, dict[int, int]]]:
-        """Yield `(bank, {expert_id: slot_idx})` covering all `unique_expert_ids`.
-
-        - Calls `on_eviction_needed()` lazily ONLY if misses will trigger eviction
-          (avoids per-layer GPU syncs on cache-hit layers).
-        - Packs all misses in a chunk into ONE MLX uint8 transfer + 1 vectorized
-          scatter into `LayerSlotBank` for fused `mx.gather_qmm`.
-        """
+        """Yield `(bank, {expert_id: slot_idx})` covering all `unique_expert_ids`."""
         bank = self._banks[layer_key]
         pol = self._policies[layer_key]
         cap = self.capacities[layer_key]

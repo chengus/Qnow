@@ -330,11 +330,70 @@ class LoadedBackbone:
     stats: dict[str, Any]
 
 
+_BACKBONE_COMPILED = False
+
+
+def compile_backbone_ops(hc: int = 4, d: int = 2048) -> None:
+    """Fuse Qwen4's 81 `GatedResidual` hyper-connection blocks and `_inject` via `mx.compile`.
+
+    Replaces repeated small elementwise Metal dispatches (`silu`, `sigmoid`,
+    `reshape`, `mul`, `mean`, `add`) across all 81 hyper-connection calls/step
+    with compiled fused Metal kernels (all compiled args are pure `mx.array`).
+    """
+    global _BACKBONE_COMPILED
+    if _BACKBONE_COMPILED:
+        return
+    from mlx_lm.models.qwen4_exp import layers as q4_layers
+
+    inv_hc = 1.0 / float(hc)
+
+    @mx.compile
+    def _compiled_inject(hyper: mx.array, x: mx.array, inject: mx.array) -> mx.array:
+        return hyper + (x[..., None, :] * inject[..., None]).reshape(*x.shape[:-1], -1)
+
+    @mx.compile
+    def _compiled_hc_mix_combine(
+        normed: mx.array,
+        up_out: mx.array,
+        inject_logits: mx.array,
+    ) -> tuple[mx.array, mx.array]:
+        w = mx.sigmoid(up_out).reshape(*up_out.shape[:-1], hc, d)
+        mixed = (w * normed.reshape(*normed.shape[:-1], hc, d)).mean(axis=-2)
+        inject = 2.0 * mx.sigmoid(inject_logits * inv_hc)
+        return mixed, inject
+
+    @mx.compile
+    def _compiled_hc_mix_only(
+        normed: mx.array,
+        up_out: mx.array,
+    ) -> mx.array:
+        w = mx.sigmoid(up_out).reshape(*up_out.shape[:-1], hc, d)
+        return (w * normed.reshape(*normed.shape[:-1], hc, d)).mean(axis=-2)
+
+    @mx.compile
+    def _compiled_silu_div(x: mx.array) -> mx.array:
+        return nn.silu(x * inv_hc)
+
+    def _fast_gated_residual_call(self: Any, hyper: mx.array) -> mx.array | tuple[mx.array, mx.array]:
+        normed = self.hc_norm(hyper)
+        down = self.input_mix_weight_down(normed)
+        w = _compiled_silu_div(down[..., : self.lowrank])
+        up_out = self.input_mix_weight_up(w)
+        if not self.use_combine:
+            return _compiled_hc_mix_only(normed, up_out)
+        return _compiled_hc_mix_combine(normed, up_out, down[..., self.lowrank :])
+
+    q4_layers._inject = _compiled_inject
+    q4_layers.GatedResidual.__call__ = _fast_gated_residual_call
+    _BACKBONE_COMPILED = True
+
+
 def load_backbone(
     model_dir: str | Path = "/Users/lucentlu/models/Qwen4-35B-A3B-MLX-4bit",
     *,
     load_tokenizer: bool = True,
     trust_remote_code: bool = True,
+    compile_ops: bool = True,
 ) -> LoadedBackbone:
     """Lazily load ONLY the ~2.82 GiB resident text backbone into MLX unified memory."""
     t0 = time.perf_counter()
@@ -433,6 +492,11 @@ def load_backbone(
     model.load_weights(list(weights.items()), strict=True)
     mx.eval(model.parameters())
     model.eval()
+    if compile_ops:
+        compile_backbone_ops(
+            hc=int(model_args.text.hc_count),
+            d=int(model_args.text.hidden_size),
+        )
     total_loaded_bytes = sum(v.nbytes for v in weights.values())
     num_loaded_tensors = len(weights)
     weights.clear()

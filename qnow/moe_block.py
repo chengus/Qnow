@@ -142,7 +142,7 @@ class PagedSwitchGLU(nn.Module):
         cap = self.slot_bank.capacities[self.layer_key]
 
         # Fast path (100% of decode T=1 and MTP verification T=2..5):
-        # All unique experts fit in LayerSlotBank -> 3 fused mx.gather_qmm calls!
+        # All unique experts live in pre-allocated LayerSlotBank -> 3 fused mx.gather_qmm calls!
         if len(unique_eids) <= cap:
             bank, eid_to_slot = next(
                 self.slot_bank.fetch_slot_chunks(
@@ -156,7 +156,6 @@ class PagedSwitchGLU(nn.Module):
             return self._gather_glu(x_in, bank, slot_indices).squeeze(-2)
 
         # Long prompt prefill chunked path (len(unique_eids) > cap):
-        # Run 3 fused mx.gather_qmm calls per chunk rather than per-expert loops.
         x_flat = x.reshape(N, D)
         expert_positions: dict[int, list[tuple[int, int]]] = defaultdict(list)
         for flat_i, eid in enumerate(idx_flat):
@@ -181,7 +180,6 @@ class PagedSwitchGLU(nn.Module):
             x_c = x_flat[mx.array(tok_ids, dtype=mx.uint32)][:, None, None, :]  # (M, 1, 1, D)
             s_c = mx.array(slot_ids, dtype=mx.uint32)[:, None]  # (M, 1)
             y_c = self._gather_glu(x_c, bank, s_c).reshape(-1, D)
-            # Materialize chunk outputs before next chunk overwrites slots
             mx.eval(y_c)
             y_parts.append(y_c)
 
