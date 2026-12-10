@@ -163,7 +163,12 @@ def main() -> None:
     parser.add_argument("--prefetch-depth", type=int, default=2, choices=[1, 2], help="Prefetch lookahead d (default: 2)")
     parser.add_argument("--prefetch-m", type=int, default=8, help="Speculative prefetch count m (default: 8)")
     parser.add_argument("--w-ctx", type=float, default=0.6, help="Learned eviction context weight (default: 0.6)")
-    parser.add_argument("--io-threads", type=int, default=4)
+    parser.add_argument("--io-threads", type=int, default=8, help="Concurrent pread() threads (default: 8)")
+    parser.add_argument(
+        "--allow-os-cache",
+        action="store_true",
+        help="Disable F_NOCACHE so macOS can cache evicted experts in free RAM",
+    )
     parser.add_argument("--mlx-cache-limit", type=int, default=256)
     parser.add_argument(
         "--prompt",
@@ -209,7 +214,11 @@ def main() -> None:
     prompt_ids = build_prompt_tokens(tokenizer, args.prompt)
     print(f"Prompt tokenized: {len(prompt_ids)} tokens | max_tokens={args.max_tokens} | budget={args.ram_budget:.1f} GiB")
 
-    store = ExpertStore(args.experts_dir, io_threads=args.io_threads, no_os_cache=True)
+    store = ExpertStore(
+        args.experts_dir,
+        io_threads=args.io_threads,
+        no_os_cache=not args.allow_os_cache,
+    )
 
     # Load Phase 3 predictor runtimes once
     prefetch_weights = args.predictors_dir / f"prefetch_d{args.prefetch_depth}.npz"

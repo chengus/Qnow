@@ -1,16 +1,17 @@
-"""Batch-ready drop-in PagedSwitchGLU for Qwen4-35B-A3B on mlx-lm (Phase 1 #3).
+"""Batch-ready drop-in PagedSwitchGLU for Qwen4-35B-A3B on mlx-lm (Phase 1 #3 / Phase 4 opt).
 
 Replaces `layer.mlp.switch_mlp` on every decoder layer so routed MoE experts are
-served from Qnow's fixed-size `ExpertSlotBank` and fetched read-only via `pread()`
-on cache misses.
+served from Qnow's fixed-size contiguous `LayerSlotBank` and executed via **3 fused
+`mx.gather_qmm` Metal kernels per layer** (instead of per-expert Python loops).
 
 Design highlights:
 - Accepts `T >= 1` tokens natively (single-token decode, MTP verification, and
   long prompt prefill) with zero dynamic weight-bank growth.
-- Deduplicates the union of expert IDs per layer into batched `pread()` calls.
-- Runs `mx.quantized_matmul` directly on each slot's tensors (no weight stacking
-  copies) using Qwen4's exact mixed precision: 4-bit gate/up + 5-bit down
-  (`group_size=64`, `mode="affine"`).
+- Deduplicates the union of expert IDs per layer into batched `pread()` calls +
+  single-transfer stacked MLX scatter updates.
+- Updates Goal #2 `EMA(h_L)` lazily with ZERO `mx.eval()` syncs on cache-hit layers.
+- Runs Qwen4's exact mixed precision: 4-bit gate/up + 5-bit down (`group_size=64`,
+  `mode="affine"`).
 """
 
 from __future__ import annotations
@@ -22,11 +23,11 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.layers.common import swiglu
 
-from qnow.cache import ExpertSlotBank, ExpertWeights
+from qnow.cache import ExpertSlotBank, LayerSlotBank
 
 
 class PagedSwitchGLU(nn.Module):
-    """Drop-in replacement for `SwitchGLU` backed by `ExpertSlotBank`."""
+    """Drop-in replacement for `SwitchGLU` backed by stacked `ExpertSlotBank` + `mx.gather_qmm`."""
 
     def __init__(
         self,
@@ -58,33 +59,42 @@ class PagedSwitchGLU(nn.Module):
         self.down_group = int(q["down_proj"]["group_size"])
         self.down_mode = str(q["down_proj"]["mode"])
 
-    def _run_expert(self, x: mx.array, ew: ExpertWeights) -> mx.array:
-        g = mx.quantized_matmul(
-            x,
-            ew.gate_w,
-            ew.gate_s,
-            ew.gate_b,
+    def _gather_glu(
+        self,
+        x_in: mx.array,
+        bank: LayerSlotBank,
+        slot_indices: mx.array,
+    ) -> mx.array:
+        """Execute all routed experts in 3 fused `mx.gather_qmm` Metal kernels."""
+        g = mx.gather_qmm(
+            x_in,
+            bank.gate_w,
+            bank.gate_s,
+            bank.gate_b,
+            rhs_indices=slot_indices,
             transpose=True,
             group_size=self.gate_group,
             bits=self.gate_bits,
             mode=self.gate_mode,
         )
-        u = mx.quantized_matmul(
-            x,
-            ew.up_w,
-            ew.up_s,
-            ew.up_b,
+        u = mx.gather_qmm(
+            x_in,
+            bank.up_w,
+            bank.up_s,
+            bank.up_b,
+            rhs_indices=slot_indices,
             transpose=True,
             group_size=self.up_group,
             bits=self.up_bits,
             mode=self.up_mode,
         )
         h = swiglu(g, u)
-        return mx.quantized_matmul(
+        return mx.gather_qmm(
             h,
-            ew.down_w,
-            ew.down_s,
-            ew.down_b,
+            bank.down_w,
+            bank.down_s,
+            bank.down_b,
+            rhs_indices=slot_indices,
             transpose=True,
             group_size=self.down_group,
             bits=self.down_bits,
@@ -92,7 +102,7 @@ class PagedSwitchGLU(nn.Module):
         )
 
     def __call__(self, x: mx.array, indices: mx.array) -> mx.array:
-        """Compute routed expert outputs for `x` of shape `(B, S, D)` and `indices` `(B, S, K)`.
+        """Compute routed expert outputs for `x` `(B, S, D)` and `indices` `(B, S, K)`.
 
         Returns tensor of shape `(B, S, K, D)` matching `mlx_lm.layers.moe.SwitchGLU`.
         """
@@ -103,70 +113,83 @@ class PagedSwitchGLU(nn.Module):
         K = indices.shape[-1]
         N = B * S
 
-        # Phase 4: update EMA(h_L) context scores for LearnedEvictionPolicy
+        # Lazy EMA update (ZERO mx.eval sync); eviction head only evaluates if eviction occurs
+        on_evict = None
         if self.eviction_runtime is not None and self._layer_idx is not None:
-            p_ctx = self.eviction_runtime.update_and_predict(self._layer_idx, x)
-            self.slot_bank.set_context_scores(self.layer_key, p_ctx)
+            self.eviction_runtime.update_ema(self._layer_idx, x)
+            l_idx = self._layer_idx
+            ev_rt = self.eviction_runtime
+            on_evict = lambda: ev_rt.predict_scores(l_idx)
 
-        # Phase 4: consume any prefetched experts staged for this layer, and
-        # schedule vertical prefetch for layer L + d (skip during long prompt prefill)
-        if self.prefetcher is not None and self._layer_idx is not None and N <= self.prefetcher.max_batch_tokens:
+        # Consume staged prefetches and trigger L+d prefetch (decode / MTP only)
+        if (
+            self.prefetcher is not None
+            and self._layer_idx is not None
+            and N <= self.prefetcher.max_batch_tokens
+        ):
             self.prefetcher.consume_for_layer(self.layer_key)
             self.prefetcher.trigger_from_layer(self._layer_idx, x)
 
-        # Fast path: single-token decode (T = 1)
-        if N == 1:
-            x_1 = x.reshape(1, D)
-            eids = [int(e) for e in indices.reshape(-1).tolist()]
-            unique_eids = list(dict.fromkeys(eids))
-            if self.prefetcher is not None and self._layer_idx is not None:
-                self.prefetcher.record_actual_usage(self.layer_key, unique_eids)
-            # For T=1, len(unique_eids) <= K (8) <= capacity, so fetch_chunks yields 1 dict
-            weights_map: dict[int, ExpertWeights] = {}
-            for chunk in self.slot_bank.fetch_chunks(self.layer_key, unique_eids):
-                weights_map.update(chunk)
-            outs = [self._run_expert(x_1, weights_map[eid]) for eid in eids]
-            return mx.concatenate(outs, axis=0).reshape(B, S, K, D)
-
-        # Batch path: T > 1 (prompt prefill or MTP verification)
-        x_flat = x.reshape(N, D)
-        idx_rows = indices.reshape(N, K).tolist()
-
-        # Group (token_idx, k_idx) pairs by expert_id
-        expert_positions: dict[int, list[tuple[int, int]]] = defaultdict(list)
-        for tok_i, row in enumerate(idx_rows):
-            for k_j, eid in enumerate(row):
-                expert_positions[int(eid)].append((tok_i, k_j))
-
-        unique_eids = list(expert_positions.keys())
-        if self.prefetcher is not None and self._layer_idx is not None and N <= self.prefetcher.max_batch_tokens:
+        idx_flat = [int(e) for e in indices.reshape(-1).tolist()]
+        unique_eids = list(dict.fromkeys(idx_flat))
+        if (
+            self.prefetcher is not None
+            and self._layer_idx is not None
+            and N <= self.prefetcher.max_batch_tokens
+        ):
             self.prefetcher.record_actual_usage(self.layer_key, unique_eids)
+
         cap = self.slot_bank.capacities[self.layer_key]
-        chunked = len(unique_eids) > cap
+
+        # Fast path (100% of decode T=1 and MTP verification T=2..5):
+        # All unique experts fit in LayerSlotBank -> 3 fused mx.gather_qmm calls!
+        if len(unique_eids) <= cap:
+            bank, eid_to_slot = next(
+                self.slot_bank.fetch_slot_chunks(
+                    self.layer_key, unique_eids, on_eviction_needed=on_evict
+                )
+            )
+            slot_indices = mx.array(
+                [eid_to_slot[e] for e in idx_flat], dtype=mx.uint32
+            ).reshape(B, S, K)
+            x_in = mx.expand_dims(x, (-2, -3))  # (B, S, 1, 1, D)
+            return self._gather_glu(x_in, bank, slot_indices).squeeze(-2)
+
+        # Long prompt prefill chunked path (len(unique_eids) > cap):
+        # Run 3 fused mx.gather_qmm calls per chunk rather than per-expert loops.
+        x_flat = x.reshape(N, D)
+        expert_positions: dict[int, list[tuple[int, int]]] = defaultdict(list)
+        for flat_i, eid in enumerate(idx_flat):
+            tok_i, k_j = divmod(flat_i, K)
+            expert_positions[eid].append((tok_i, k_j))
 
         y_parts: list[mx.array] = []
         flat_positions: list[int] = []
 
-        for chunk_weights in self.slot_bank.fetch_chunks(self.layer_key, unique_eids):
-            chunk_ys: list[mx.array] = []
-            for eid, ew in chunk_weights.items():
-                positions = expert_positions[eid]
-                tok_idx = mx.array([t for t, _ in positions], dtype=mx.uint32)
-                x_e = x_flat[tok_idx]
-                y_e = self._run_expert(x_e, ew)
-                chunk_ys.append(y_e)
-                flat_positions.extend(t * K + k for t, k in positions)
-            if chunked and chunk_ys:
-                # Materialize chunk outputs before next chunk evicts these slots
-                mx.eval(*chunk_ys)
-            y_parts.extend(chunk_ys)
+        for bank, chunk_map in self.slot_bank.fetch_slot_chunks(
+            self.layer_key, unique_eids, on_eviction_needed=on_evict
+        ):
+            tok_ids: list[int] = []
+            slot_ids: list[int] = []
+            for eid, slot_idx in chunk_map.items():
+                for tok_i, k_j in expert_positions[eid]:
+                    tok_ids.append(tok_i)
+                    slot_ids.append(slot_idx)
+                    flat_positions.append(tok_i * K + k_j)
+            if not tok_ids:
+                continue
+            x_c = x_flat[mx.array(tok_ids, dtype=mx.uint32)][:, None, None, :]  # (M, 1, 1, D)
+            s_c = mx.array(slot_ids, dtype=mx.uint32)[:, None]  # (M, 1)
+            y_c = self._gather_glu(x_c, bank, s_c).reshape(-1, D)
+            # Materialize chunk outputs before next chunk overwrites slots
+            mx.eval(y_c)
+            y_parts.append(y_c)
 
         all_y = mx.concatenate(y_parts, axis=0)  # (N * K, D)
         inv_order = [0] * (N * K)
         for out_i, flat_p in enumerate(flat_positions):
             inv_order[flat_p] = out_i
-        reordered = all_y[mx.array(inv_order, dtype=mx.uint32)]
-        return reordered.reshape(B, S, K, D)
+        return all_y[mx.array(inv_order, dtype=mx.uint32)].reshape(B, S, K, D)
 
 
 def attach_slot_bank(

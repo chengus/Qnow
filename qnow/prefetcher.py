@@ -183,20 +183,24 @@ class EvictionPredictorRuntime:
     def reset(self) -> None:
         self._ema = [None] * self.num_layers
 
-    def update_and_predict(self, layer_idx: int, x: Any) -> np.ndarray:
-        """Update layer `layer_idx`'s rolling `EMA(h_L)` and return `p_ctx` `(256,)`."""
+    def update_ema(self, layer_idx: int, x: Any) -> None:
+        """Lazily update layer `layer_idx`'s rolling `EMA(h_L)` with ZERO `mx.eval()` sync."""
         import mlx.core as mx
-        import mlx.nn as nn
 
         x_2d = x.reshape(-1, x.shape[-1]).astype(mx.float16)
-        # For T > 1 batches, summarize with mean hidden state before EMA update
         x_cur = x_2d[0] if x_2d.shape[0] == 1 else mx.mean(x_2d, axis=0)
         prev = self._ema[layer_idx]
-        if prev is None:
-            ema = x_cur
-        else:
-            ema = self.ema_beta * prev + (1.0 - self.ema_beta) * x_cur
-        self._ema[layer_idx] = ema
+        self._ema[layer_idx] = (
+            x_cur if prev is None else (self.ema_beta * prev + (1.0 - self.ema_beta) * x_cur)
+        )
+
+    def predict_scores(self, layer_idx: int) -> np.ndarray | None:
+        """Evaluate `EvictionReuseMLP(EMA(h_L))` ONLY when eviction actually occurs."""
+        ema = self._ema[layer_idx]
+        if ema is None or layer_idx not in self._layers:
+            return None
+        import mlx.core as mx
+        import mlx.nn as nn
 
         fc1_w, fc1_b, ln_w, ln_b, fc2_w, fc2_b = self._layers[layer_idx]
         h = ema[None, :] @ fc1_w.T + fc1_b
@@ -205,6 +209,10 @@ class EvictionPredictorRuntime:
         probs = mx.sigmoid(h @ fc2_w.T + fc2_b)[0]
         mx.eval(probs, ema)
         return np.asarray(probs, dtype=np.float32)
+
+    def update_and_predict(self, layer_idx: int, x: Any) -> np.ndarray | None:
+        self.update_ema(layer_idx, x)
+        return self.predict_scores(layer_idx)
 
 
 # ---------------------------------------------------------------------------

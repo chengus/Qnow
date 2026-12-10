@@ -25,7 +25,7 @@ import os
 from pathlib import Path
 import sys
 import time
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 import mlx.core as mx
 import numpy as np
@@ -59,15 +59,15 @@ class ExpertWeights:
 
     @classmethod
     def from_blob(cls, blob: bytes, layout: list[dict[str, Any]]) -> ExpertWeights:
-        mv = memoryview(blob)
+        """Single-copy blob load: 1 MLX uint8 transfer + 9 zero-copy views."""
+        raw = mx.array(memoryview(blob), dtype=mx.uint8)
         arrays: dict[str, mx.array] = {}
         for item in layout:
             off = item["offset"]
             nbytes = item["nbytes"]
             dtype = _DTYPE_MAP[item["dtype"]]
             shape = tuple(item["shape"])
-            arr = mx.array(mv[off : off + nbytes], dtype=mx.uint8).view(dtype).reshape(shape)
-            arrays[item["name"]] = arr
+            arrays[item["name"]] = raw[off : off + nbytes].view(dtype).reshape(shape)
         return cls(
             gate_w=arrays["gate_proj.weight"],
             gate_s=arrays["gate_proj.scales"],
@@ -79,6 +79,91 @@ class ExpertWeights:
             down_s=arrays["down_proj.scales"],
             down_b=arrays["down_proj.biases"],
         )
+
+
+def _blobs_to_stacked_tensors(
+    blobs: list[bytes],
+    layout: list[dict[str, Any]],
+    expert_bytes: int,
+) -> dict[str, mx.array]:
+    """Pack `M` expert blobs in 1 single MLX transfer + 9 zero-copy stacked views `(M, ...)`."""
+    m = len(blobs)
+    if m == 1:
+        raw = mx.array(memoryview(blobs[0]), dtype=mx.uint8).reshape(1, expert_bytes)
+    else:
+        buf = bytearray(m * expert_bytes)
+        for i, b in enumerate(blobs):
+            start = i * expert_bytes
+            buf[start : start + expert_bytes] = b
+        raw = mx.array(memoryview(buf), dtype=mx.uint8).reshape(m, expert_bytes)
+
+    stacked: dict[str, mx.array] = {}
+    for item in layout:
+        off = item["offset"]
+        nbytes = item["nbytes"]
+        dtype = _DTYPE_MAP[item["dtype"]]
+        shape = (m,) + tuple(item["shape"])
+        stacked[item["name"]] = raw[:, off : off + nbytes].view(dtype).reshape(shape)
+    return stacked
+
+
+class LayerSlotBank:
+    """Contiguous stacked MLX slot bank for one MoE layer (enables fused `mx.gather_qmm`)."""
+
+    def __init__(self, capacity: int, layout: list[dict[str, Any]]) -> None:
+        self.capacity = int(capacity)
+        self.eid_to_slot: dict[int, int] = {}
+        self.slot_to_eid: list[int | None] = [None] * self.capacity
+        self.free_slots: list[int] = list(range(self.capacity - 1, -1, -1))
+
+        # Pre-allocate fixed-size contiguous stacked tensors [cap, ...]
+        meta = {item["name"]: (_DTYPE_MAP[item["dtype"]], tuple(item["shape"])) for item in layout}
+        def _alloc(name: str) -> mx.array:
+            dt, sh = meta[name]
+            return mx.zeros((self.capacity,) + sh, dtype=dt)
+
+        self.gate_w = _alloc("gate_proj.weight")
+        self.gate_s = _alloc("gate_proj.scales")
+        self.gate_b = _alloc("gate_proj.biases")
+        self.up_w = _alloc("up_proj.weight")
+        self.up_s = _alloc("up_proj.scales")
+        self.up_b = _alloc("up_proj.biases")
+        self.down_w = _alloc("down_proj.weight")
+        self.down_s = _alloc("down_proj.scales")
+        self.down_b = _alloc("down_proj.biases")
+
+    @property
+    def resident_count(self) -> int:
+        return len(self.eid_to_slot)
+
+    def scatter_batch(self, slot_indices: list[int], stacked: dict[str, mx.array]) -> None:
+        """Write `M` stacked experts into `slot_indices` in one vectorized MLX update."""
+        idx = mx.array(slot_indices, dtype=mx.uint32)
+        self.gate_w[idx] = stacked["gate_proj.weight"]
+        self.gate_s[idx] = stacked["gate_proj.scales"]
+        self.gate_b[idx] = stacked["gate_proj.biases"]
+        self.up_w[idx] = stacked["up_proj.weight"]
+        self.up_s[idx] = stacked["up_proj.scales"]
+        self.up_b[idx] = stacked["up_proj.biases"]
+        self.down_w[idx] = stacked["down_proj.weight"]
+        self.down_s[idx] = stacked["down_proj.scales"]
+        self.down_b[idx] = stacked["down_proj.biases"]
+
+    def scatter_single(self, slot_idx: int, ew: ExpertWeights) -> None:
+        self.gate_w[slot_idx] = ew.gate_w
+        self.gate_s[slot_idx] = ew.gate_s
+        self.gate_b[slot_idx] = ew.gate_b
+        self.up_w[slot_idx] = ew.up_w
+        self.up_s[slot_idx] = ew.up_s
+        self.up_b[slot_idx] = ew.up_b
+        self.down_w[slot_idx] = ew.down_w
+        self.down_s[slot_idx] = ew.down_s
+        self.down_b[slot_idx] = ew.down_b
+
+    def clear(self) -> None:
+        self.eid_to_slot.clear()
+        self.slot_to_eid = [None] * self.capacity
+        self.free_slots = list(range(self.capacity - 1, -1, -1))
 
 
 # ---------------------------------------------------------------------------
@@ -593,21 +678,46 @@ class ExpertSlotBank:
             cap = max(8, min(store.num_experts_per_layer, int(slots_per_layer)))
             self.capacities = {k: cap for k in keys}
 
-        # Fixed-capacity per-layer tables: expert_id -> ExpertWeights
-        self._slots: dict[str, dict[int, ExpertWeights]] = {k: {} for k in keys}
+        # Fixed-capacity per-layer contiguous stacked banks for fused mx.gather_qmm
+        self._banks: dict[str, LayerSlotBank] = {
+            k: LayerSlotBank(self.capacities[k], store.layout) for k in keys
+        }
         self._policies: dict[str, EvictionPolicy] = {
             k: make_policy(policy, lrfu_lambda=lrfu_lambda, capacity=self.capacities[k], w_ctx=w_ctx)
             for k in keys
         }
         self.stats = CacheStats()
 
+    def get_bank(self, layer_key: str) -> LayerSlotBank:
+        return self._banks[layer_key]
+
     def has_expert(self, layer_key: str, expert_id: int) -> bool:
-        return expert_id in self._slots[layer_key]
+        return expert_id in self._banks[layer_key].eid_to_slot
 
     def set_context_scores(self, layer_key: str, p_ctx: np.ndarray) -> None:
         pol = self._policies.get(layer_key)
         if isinstance(pol, LearnedEvictionPolicy):
             pol.set_context_scores(p_ctx)
+
+    def _alloc_slot_for(self, layer_key: str, expert_id: int, pinned: set[int]) -> int:
+        bank = self._banks[layer_key]
+        pol = self._policies[layer_key]
+        existing = bank.eid_to_slot.get(expert_id)
+        if existing is not None:
+            pol.on_access(expert_id)
+            return existing
+
+        if bank.free_slots:
+            slot_idx = bank.free_slots.pop()
+        else:
+            victim = pol.select_victim(pinned)
+            slot_idx = bank.eid_to_slot.pop(victim)
+            pol.remove(victim)
+
+        bank.eid_to_slot[expert_id] = slot_idx
+        bank.slot_to_eid[slot_idx] = expert_id
+        pol.on_access(expert_id)
+        return slot_idx
 
     def insert_prefetched(
         self,
@@ -618,10 +728,11 @@ class ExpertSlotBank:
         pinned: set[int] | None = None,
     ) -> bool:
         """Insert a speculatively prefetched expert if not already resident."""
-        table = self._slots[layer_key]
-        if expert_id in table:
+        bank = self._banks[layer_key]
+        if expert_id in bank.eid_to_slot:
             return False
-        self._insert(layer_key, expert_id, weights, pinned or set())
+        slot_idx = self._alloc_slot_for(layer_key, expert_id, pinned or set())
+        bank.scatter_single(slot_idx, weights)
         return True
 
     @property
@@ -634,79 +745,77 @@ class ExpertSlotBank:
 
     @property
     def resident_slots(self) -> int:
-        return sum(len(d) for d in self._slots.values())
+        return sum(b.resident_count for b in self._banks.values())
 
     @property
     def resident_bytes(self) -> int:
         return self.resident_slots * self.store.expert_bytes
 
-    def _insert(self, layer_key: str, expert_id: int, weights: ExpertWeights, pinned: set[int]) -> None:
-        table = self._slots[layer_key]
-        pol = self._policies[layer_key]
-        cap = self.capacities[layer_key]
+    def fetch_slot_chunks(
+        self,
+        layer_key: str,
+        unique_expert_ids: list[int],
+        *,
+        on_eviction_needed: Callable[[], np.ndarray | None] | None = None,
+    ) -> Iterator[tuple[LayerSlotBank, dict[int, int]]]:
+        """Yield `(bank, {expert_id: slot_idx})` covering all `unique_expert_ids`.
 
-        if expert_id not in table and len(table) >= cap:
-            victim = pol.select_victim(pinned)
-            del table[victim]
-            pol.remove(victim)
-
-        table[expert_id] = weights
-        pol.on_access(expert_id)
-
-    def fetch_chunks(
-        self, layer_key: str, unique_expert_ids: list[int]
-    ) -> Iterator[dict[int, ExpertWeights]]:
-        """Yield dicts of `{expert_id: ExpertWeights}` covering all `unique_expert_ids`.
-
-        - Common decode / MTP path (`len(unique_expert_ids) <= capacity`):
-          Pins all hits, fetches all misses in one batched `pread()`, inserts them
-          into evicted slots, and yields a single dict containing every expert.
-        - Long prompt prefill path (`len(unique_expert_ids) > capacity`):
-          First yields all already-cached hits (0 SSD reads), then streams misses
-          in chunks of `capacity` so slot memory never exceeds the configured cap.
+        - Calls `on_eviction_needed()` lazily ONLY if misses will trigger eviction
+          (avoids per-layer GPU syncs on cache-hit layers).
+        - Packs all misses in a chunk into ONE MLX uint8 transfer + 1 vectorized
+          scatter into `LayerSlotBank` for fused `mx.gather_qmm`.
         """
-        table = self._slots[layer_key]
+        bank = self._banks[layer_key]
         pol = self._policies[layer_key]
         cap = self.capacities[layer_key]
 
         hits: list[int] = []
         misses: list[int] = []
         for eid in unique_expert_ids:
-            if eid in table:
+            if eid in bank.eid_to_slot:
                 hits.append(eid)
             else:
                 misses.append(eid)
 
-        # Update stats
         n_hits, n_misses = len(hits), len(misses)
         self.stats.hits += n_hits
         self.stats.misses += n_misses
         self.stats.per_layer_hits[layer_key] = self.stats.per_layer_hits.get(layer_key, 0) + n_hits
         self.stats.per_layer_misses[layer_key] = self.stats.per_layer_misses.get(layer_key, 0) + n_misses
 
-        # Touch hits immediately
         for eid in hits:
             pol.on_access(eid)
 
+        # Lazily refresh learned eviction context ONLY if eviction is actually needed
+        if misses and on_eviction_needed is not None and (bank.resident_count + len(misses) > cap):
+            p_ctx = on_eviction_needed()
+            if p_ctx is not None:
+                self.set_context_scores(layer_key, p_ctx)
+
         # Fast path: entire working set fits in this layer's slot bank
         if len(unique_expert_ids) <= cap:
-            pinned = set(unique_expert_ids)
             if misses:
+                pinned = set(unique_expert_ids)
                 t0 = time.perf_counter()
                 raw_blobs = self.store.pread_batch(layer_key, misses)
                 dt = time.perf_counter() - t0
                 self.stats.pread_calls += len(misses)
                 self.stats.bytes_read += len(misses) * self.store.expert_bytes
                 self.stats.pread_seconds += dt
-                for eid in misses:
-                    ew = ExpertWeights.from_blob(raw_blobs[eid], self.store.layout)
-                    self._insert(layer_key, eid, ew, pinned)
-            yield {eid: table[eid] for eid in unique_expert_ids}
+
+                slot_indices = [self._alloc_slot_for(layer_key, eid, pinned) for eid in misses]
+                stacked = _blobs_to_stacked_tensors(
+                    [raw_blobs[eid] for eid in misses],
+                    self.store.layout,
+                    self.store.expert_bytes,
+                )
+                bank.scatter_batch(slot_indices, stacked)
+            yield bank, {eid: bank.eid_to_slot[eid] for eid in unique_expert_ids}
             return
 
         # Prefill chunked path: serve all hits first before evicting any of them
         if hits:
-            yield {eid: table[eid] for eid in hits}
+            yield bank, {eid: bank.eid_to_slot[eid] for eid in hits}
 
         for start in range(0, len(misses), cap):
             chunk = misses[start : start + cap]
@@ -717,14 +826,19 @@ class ExpertSlotBank:
             self.stats.pread_calls += len(chunk)
             self.stats.bytes_read += len(chunk) * self.store.expert_bytes
             self.stats.pread_seconds += dt
-            for eid in chunk:
-                ew = ExpertWeights.from_blob(raw_blobs[eid], self.store.layout)
-                self._insert(layer_key, eid, ew, pinned)
-            yield {eid: table[eid] for eid in chunk}
+
+            slot_indices = [self._alloc_slot_for(layer_key, eid, pinned) for eid in chunk]
+            stacked = _blobs_to_stacked_tensors(
+                [raw_blobs[eid] for eid in chunk],
+                self.store.layout,
+                self.store.expert_bytes,
+            )
+            bank.scatter_batch(slot_indices, stacked)
+            yield bank, {eid: bank.eid_to_slot[eid] for eid in chunk}
 
     def clear(self) -> None:
-        for d in self._slots.values():
-            d.clear()
+        for b in self._banks.values():
+            b.clear()
         for pol in self._policies.values():
             pol.clear()
         self.stats.reset()

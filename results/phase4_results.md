@@ -75,3 +75,27 @@ Comparing overlapped `async` `ctypes` `libc.pread()` vs. strictly `serialized` p
    - Under Live MTP (`k=3`), batched verification already coalesces ~5–6 unique misses/layer into parallel `pread()`s at `0.386 ms/expert`. Adding speculative reads with ~45% waste saturates NVMe bandwidth (`0.386 → 0.533 ms/expert`), slowing MTP from `6.00` to `5.20 tok/s`.
 3. **Why `6.0 GiB` Outperforms `8.0 GiB` on a Multitasking 16 GB Mac:**
    - Although `8.0 GiB` achieves a much higher cache hit rate (`87.3%` vs `76.2%`, cutting SSD traffic nearly in half to `73.8 MiB/tok`), wiring `7.6 GiB` of Metal memory on a 16 GB host leaves less headroom for macOS + IDE/browser, increasing per-expert I/O latency (`0.59–0.69 ms` vs `0.39–0.50 ms`). `8–10 GiB` is best reserved for dedicated mode with other apps closed.
+
+---
+
+## 5. Post-Optimization Results (`mx.gather_qmm` + Lazy Eviction + Single-Copy Scatter + `io_threads=8`)
+
+Raw metrics: [`artifacts/phase4_opt_6g_nocache.json`](../artifacts/phase4_opt_6g_nocache.json) · [`artifacts/phase4_opt_6g_oscache.json`](../artifacts/phase4_opt_6g_oscache.json) (`6.0 GiB` Balanced tier, `128` tokens, **100% bit-exact greedy parity** across all 14 runs):
+
+| Configuration (`6.0 GiB`, `F_NOCACHE=1`) | Before (tok/s) | **After (tok/s)** | Speedup vs. Before | vs. Phase 1 LRU (`3.94`) | Hit Rate | Swap Delta |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `1_lru_k0_uniform` | 3.94 | **4.74** | +20.3% | +20.3% | 72.44% | +1771 MiB* |
+| `2_lrfu_k0_nonuniform` | 4.59 | **5.30** | +15.5% | +34.5% | 74.75% | +498 MiB |
+| `3_s3fifo_k0_nonuniform` | 3.50 | **5.04** | +44.0% | +27.9% | 74.73% | -96 MiB |
+| `4_learned_evict_k0` | 4.29 | **4.88** *(6.51 w/ OS cache)* | +13.8% | +23.9% | 76.35% | -153 MiB |
+| `5_plus_prefetch_async_k0` | 4.25 | **5.88** | **+38.4%** | +49.2% | **82.74%** | +120 MiB |
+| **`6_live_mtp_k3_learned`** | 6.00 | **`6.88`** | **+14.7%** | **+74.6%** | 71.96% | **+52 MiB** |
+| `7_full_mtp_k3_prefetch` | 5.20 | **5.81** | +11.7% | +47.5% | 77.95% | -119 MiB |
+
+*\*Cold-start swap pushout on first config; steady-state swap across configs 3–7 is flat (`-153` to `+120 MiB`), and peak process RSS dropped in half (`3.64 GiB → 1.76 GiB`).*
+
+**Highlights:**
+- **New peak speed:** **`6.88 tok/s`** (`6_live_mtp_k3_learned`, `F_NOCACHE=1`) — **+74.6% over Phase 1 LRU (`3.94 tok/s`)**, with `avg_pread_ms = 0.368 ms`, `rollback_seconds = 1.31s` (down from `2.17s`), and `peak_rss = 1.76 GiB`.
+- **Prefetch now gives a huge `k=0` win:** `5_plus_prefetch_async_k0` jumped from `4.25 → 5.88 tok/s` (**+20.5% over no-prefetch `4.88 tok/s`**), with `wait_seconds` dropping `2.03s → 0.55s`.
+- **`--allow-os-cache` vs `F_NOCACHE=1`:** `--allow-os-cache` boosts `k=0` decode to **`6.51–6.53 tok/s`** (`4_learned_evict_k0` / `3_s3fifo_k0_nonuniform`), while `F_NOCACHE=1` remains fastest for Live MTP (`6.88` vs `5.07 tok/s`) by avoiding OS page-cache memory pressure.
+
