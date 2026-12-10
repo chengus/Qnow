@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections import OrderedDict, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 import ctypes
 from dataclasses import dataclass, field
 import fcntl
@@ -26,10 +26,13 @@ import os
 from pathlib import Path
 import sys
 import time
-from typing import Any, Callable, Iterator
+from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 import mlx.core as mx
 import numpy as np
+
+if TYPE_CHECKING:
+    from qnow.prefetcher import AsyncExpertPrefetcher
 
 
 MIB = 1024**2
@@ -561,23 +564,28 @@ class ExpertStore:
                 f"libc.pread short read at offset={offset}: {n} != {self.expert_bytes} (errno={err})",
             )
 
-    def pread_into_staging(self, layer_key: str, expert_ids: list[int]) -> np.ndarray:
-        """Read `expert_ids` directly into a contiguous `(M, expert_bytes)` uint8 buffer.
+    def pread_into_staging(
+        self, layer_key: str, expert_ids: list[int], *, reserved_slots: int = 0
+    ) -> np.ndarray:
+        """Read experts into the staging buffer, with optional room for prefetched rows.
 
-        Reuses the pre-allocated staging buffer for `M <= staging_slots` (100% of
-        decode and MTP verify steps) with zero heap allocations or byte copies.
+        Reuses the pre-allocated buffer when the reads and reserved rows fit.
+        Demand reads write directly into staging without an intermediate copy.
         """
         m = len(expert_ids)
-        if m == 0:
+        total_slots = m + reserved_slots
+        if total_slots == 0:
             return self._staging[:0]
 
-        if m <= self._staging_slots:
+        if total_slots <= self._staging_slots:
             buf = self._staging
             base_ptr = self._staging_base_ptr
         else:
-            buf = np.empty((m, self.expert_bytes), dtype=np.uint8)
+            buf = np.empty((total_slots, self.expert_bytes), dtype=np.uint8)
             base_ptr = int(buf.ctypes.data)
 
+        if m == 0:
+            return buf
         fd = self._fds[layer_key]
         ebytes = self.expert_bytes
         if m == 1 or self._pool is None:
@@ -588,8 +596,13 @@ class ExpertStore:
                 self._pool.submit(self._pread_into_ptr, fd, base_ptr + i * ebytes, eid * ebytes)
                 for i, eid in enumerate(expert_ids)
             ]
-            for fut in futs:
-                fut.result()
+            try:
+                for fut in futs:
+                    fut.result()
+            except BaseException:
+                # Other workers may still be writing into the reusable staging buffer.
+                wait(futs)
+                raise
         return buf
 
     def pread_raw(self, layer_key: str, expert_id: int) -> bytes:
@@ -884,12 +897,49 @@ class ExpertSlotBank:
     def resident_bytes(self) -> int:
         return self.resident_slots * self.store.expert_bytes
 
+    def _load_misses(
+        self,
+        layer_key: str,
+        misses: list[int],
+        pinned: set[int],
+        prefetched: dict[int, Future[bytes]],
+        prefetcher: AsyncExpertPrefetcher | None,
+    ) -> None:
+        prefetched_ids = [eid for eid in misses if eid in prefetched] if prefetched else []
+        demand_ids = [eid for eid in misses if eid not in prefetched] if prefetched_ids else misses
+
+        # Start the uncovered reads while the selected prefetches are still running.
+        t0 = time.perf_counter()
+        staging = self.store.pread_into_staging(
+            layer_key, demand_ids, reserved_slots=len(prefetched_ids)
+        )
+        if demand_ids:
+            self.stats.pread_seconds += time.perf_counter() - t0
+            self.stats.pread_calls += len(demand_ids)
+            self.stats.bytes_read += len(demand_ids) * self.store.expert_bytes
+
+        wait_seconds = 0.0
+        load_order = demand_ids
+        if prefetched_ids:
+            t0 = time.perf_counter()
+            for row, eid in enumerate(prefetched_ids, start=len(demand_ids)):
+                staging[row] = np.frombuffer(prefetched[eid].result(), dtype=np.uint8)
+            wait_seconds = time.perf_counter() - t0
+            load_order = demand_ids + prefetched_ids
+
+        stacked = _staging_to_stacked_tensors(staging, len(load_order), self.store.layout)
+        slot_indices = [self._alloc_slot_for(layer_key, eid, pinned) for eid in load_order]
+        self._banks[layer_key].scatter_batch(slot_indices, stacked)
+        if prefetched_ids and prefetcher is not None:
+            prefetcher.record_inserted(len(prefetched_ids), wait_seconds)
+
     def fetch_slot_chunks(
         self,
         layer_key: str,
         unique_expert_ids: list[int],
         *,
         on_eviction_needed: Callable[[], np.ndarray | None] | None = None,
+        prefetcher: AsyncExpertPrefetcher | None = None,
     ) -> Iterator[tuple[LayerSlotBank, dict[int, int]]]:
         """Yield `(bank, {expert_id: slot_idx})` covering all `unique_expert_ids`."""
         bank = self._banks[layer_key]
@@ -904,7 +954,10 @@ class ExpertSlotBank:
             else:
                 misses.append(eid)
 
-        n_hits, n_misses = len(hits), len(misses)
+        prefetched = prefetcher.claim_for_layer(layer_key, misses) if prefetcher is not None else {}
+        # Cache hits include selected prefetches that replace a demand read.
+        n_hits = len(hits) + len(prefetched)
+        n_misses = len(misses) - len(prefetched)
         self.stats.hits += n_hits
         self.stats.misses += n_misses
         self.stats.per_layer_hits[layer_key] = self.stats.per_layer_hits.get(layer_key, 0) + n_hits
@@ -922,17 +975,7 @@ class ExpertSlotBank:
         # Fast path: entire working set fits in this layer's slot bank
         if len(unique_expert_ids) <= cap:
             if misses:
-                pinned = set(unique_expert_ids)
-                t0 = time.perf_counter()
-                staging = self.store.pread_into_staging(layer_key, misses)
-                dt = time.perf_counter() - t0
-                self.stats.pread_calls += len(misses)
-                self.stats.bytes_read += len(misses) * self.store.expert_bytes
-                self.stats.pread_seconds += dt
-
-                slot_indices = [self._alloc_slot_for(layer_key, eid, pinned) for eid in misses]
-                stacked = _staging_to_stacked_tensors(staging, len(misses), self.store.layout)
-                bank.scatter_batch(slot_indices, stacked)
+                self._load_misses(layer_key, misses, set(unique_expert_ids), prefetched, prefetcher)
             yield bank, {eid: bank.eid_to_slot[eid] for eid in unique_expert_ids}
             return
 
@@ -942,17 +985,7 @@ class ExpertSlotBank:
 
         for start in range(0, len(misses), cap):
             chunk = misses[start : start + cap]
-            pinned = set(chunk)
-            t0 = time.perf_counter()
-            staging = self.store.pread_into_staging(layer_key, chunk)
-            dt = time.perf_counter() - t0
-            self.stats.pread_calls += len(chunk)
-            self.stats.bytes_read += len(chunk) * self.store.expert_bytes
-            self.stats.pread_seconds += dt
-
-            slot_indices = [self._alloc_slot_for(layer_key, eid, pinned) for eid in chunk]
-            stacked = _staging_to_stacked_tensors(staging, len(chunk), self.store.layout)
-            bank.scatter_batch(slot_indices, stacked)
+            self._load_misses(layer_key, chunk, set(chunk), prefetched, prefetcher)
             yield bank, {eid: bank.eid_to_slot[eid] for eid in chunk}
 
     def clear(self) -> None:

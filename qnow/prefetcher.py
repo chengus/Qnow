@@ -16,18 +16,19 @@ Provides:
 
 from __future__ import annotations
 
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 import ctypes
 import ctypes.util
 from dataclasses import dataclass
 from pathlib import Path
 import queue
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from qnow.cache import ExpertSlotBank, ExpertWeights
+if TYPE_CHECKING:
+    from qnow.cache import ExpertSlotBank
 
 MIB = 1024**2
 
@@ -291,6 +292,7 @@ class PrefetchStats:
     bytes_prefetched: int = 0
     predict_seconds: float = 0.0
     wait_seconds: float = 0.0
+    cancelled: int = 0
 
     def reset(self) -> None:
         self.submitted = 0
@@ -300,6 +302,7 @@ class PrefetchStats:
         self.bytes_prefetched = 0
         self.predict_seconds = 0.0
         self.wait_seconds = 0.0
+        self.cancelled = 0
 
     def summary(self) -> dict[str, Any]:
         total_eval = self.useful + self.wasted
@@ -309,6 +312,7 @@ class PrefetchStats:
             "inserted": self.inserted,
             "useful": self.useful,
             "wasted": self.wasted,
+            "cancelled": self.cancelled,
             "precision_pct": round(precision, 2),
             "prefetched_mib": round(self.bytes_prefetched / MIB, 2),
             "predict_seconds": round(self.predict_seconds, 3),
@@ -347,10 +351,8 @@ class AsyncExpertPrefetcher:
             num_threads=io_threads,
             num_staging_buffers=max(24, prefetch_m * 4),
         )
-        # layer_key -> {expert_id: Future[bytes]}
         self._inflight: dict[str, dict[int, Future[bytes]]] = {}
-        # layer_key -> set of expert_ids inserted by prefetch right before this layer ran
-        self._recently_prefetched: dict[str, set[int]] = {}
+        self._detached_reads: set[Future[bytes]] = set()
         self.stats = PrefetchStats()
 
     def build_prediction_for_layer(
@@ -375,7 +377,7 @@ class AsyncExpertPrefetcher:
         pred_eids: list[int],
     ) -> None:
         """Schedule deduplicated `pread()`s for already-evaluated `pred_eids`."""
-        inflight_l = self._inflight.setdefault(tgt_key, {})
+        inflight_l = self._inflight.get(tgt_key, {})
         to_fetch = [
             eid
             for eid in pred_eids
@@ -383,6 +385,7 @@ class AsyncExpertPrefetcher:
         ]
         if not to_fetch:
             return
+        self._inflight[tgt_key] = inflight_l
 
         store = self.slot_bank.store
         fd = store._fds[tgt_key]
@@ -393,9 +396,11 @@ class AsyncExpertPrefetcher:
         self.stats.submitted += len(to_fetch)
         self.stats.bytes_prefetched += len(to_fetch) * ebytes
 
-        # In strictly serialized mode, finish all submitted preads BEFORE GPU continues
+        # The serialized benchmark still finishes I/O before the next layer runs.
         if self.pipeline_mode == "serialized":
-            self.consume_for_layer(tgt_key)
+            t0 = time.perf_counter()
+            wait(inflight_l.values())
+            self.stats.wait_seconds += time.perf_counter() - t0
 
     def trigger_from_layer(self, src_l: int, x: Any) -> None:
         """Predict experts for `src_l + depth` and schedule deduplicated `pread()`s."""
@@ -413,42 +418,43 @@ class AsyncExpertPrefetcher:
         self.stats.predict_seconds += time.perf_counter() - t0
         self.submit_predicted(tgt_key, pred_eids)
 
-    def consume_for_layer(self, layer_key: str) -> None:
-        """Await any in-flight prefetches for `layer_key` and batch-scatter in 1 transfer."""
-        inflight_l = self._inflight.pop(layer_key, None)
-        if not inflight_l:
-            return
-        t0 = time.perf_counter()
-        eids = list(inflight_l.keys())
-        blobs = [inflight_l[eid].result() for eid in eids]
-        inserted_eids = self.slot_bank.insert_prefetched_batch(
-            layer_key, eids, blobs, pinned=set(eids)
-        )
-        if inserted_eids:
-            self.stats.inserted += len(inserted_eids)
-            self._recently_prefetched.setdefault(layer_key, set()).update(inserted_eids)
-        self.stats.wait_seconds += time.perf_counter() - t0
+    def claim_for_layer(self, layer_key: str, misses: list[int]) -> dict[int, Future[bytes]]:
+        """Hand off reads for routed misses. Discard unused predictions without waiting."""
+        inflight = self._inflight.pop(layer_key, None)
+        if not inflight:
+            return {}
 
-    def record_actual_usage(self, layer_key: str, actual_eids: list[int]) -> None:
-        """Attribute previously prefetched experts for `layer_key` as useful vs wasted."""
-        pref = self._recently_prefetched.pop(layer_key, None)
-        if not pref:
+        self._detached_reads = {future for future in self._detached_reads if not future.done()}
+        selected = {eid: inflight.pop(eid) for eid in misses if eid in inflight}
+        # Drain outstanding reads at flush even if decode fails before consuming them.
+        self._detached_reads.update(future for future in selected.values() if not future.done())
+        for future in inflight.values():
+            self._discard(future)
+        return selected
+
+    def _discard(self, future: Future[bytes]) -> None:
+        if future.cancel():
+            self.stats.cancelled += 1
+            self.stats.bytes_prefetched -= self.slot_bank.store.expert_bytes
             return
-        actual = set(actual_eids)
-        u = len(pref & actual)
-        self.stats.useful += u
-        self.stats.wasted += len(pref) - u
+        self.stats.wasted += 1
+        if not future.done():
+            self._detached_reads.add(future)
+
+    def record_inserted(self, count: int, wait_seconds: float) -> None:
+        self.stats.useful += count
+        self.stats.inserted += count
+        self.stats.wait_seconds += wait_seconds
+        self._detached_reads = {future for future in self._detached_reads if not future.done()}
 
     def flush(self) -> None:
-        """Wait for and discard any remaining in-flight futures between sequences."""
+        """Cancel queued reads and drain running reads before reusing or closing the store."""
         for inflight_l in self._inflight.values():
             for fut in inflight_l.values():
-                try:
-                    fut.result()
-                except Exception:
-                    pass
+                self._discard(fut)
         self._inflight.clear()
-        self._recently_prefetched.clear()
+        wait(self._detached_reads)
+        self._detached_reads.clear()
 
     def close(self) -> None:
         self.flush()

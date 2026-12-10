@@ -121,20 +121,19 @@ class PagedSwitchGLU(nn.Module):
             ev_rt = self.eviction_runtime
             on_evict = lambda: ev_rt.predict_scores(l_idx)
 
-        # Consume staged prefetches and co-evaluate L+d prediction with router indices (1 sync)
-        use_prefetch = (
-            self.prefetcher is not None
-            and self._layer_idx is not None
-            and N <= self.prefetcher.max_batch_tokens
-        )
+        # Co-evaluate L+d predictions with the router before resolving current misses.
+        prefetcher = self.prefetcher
         pred_graph = None
-        if use_prefetch:
-            self.prefetcher.consume_for_layer(self.layer_key)
-            pred_graph = self.prefetcher.build_prediction_for_layer(
-                self._layer_idx, x, batch_tokens=N
-            )
+        if (
+            prefetcher is not None
+            and self._layer_idx is not None
+            and N <= prefetcher.max_batch_tokens
+        ):
+            pred_graph = prefetcher.build_prediction_for_layer(self._layer_idx, x, batch_tokens=N)
+        else:
+            prefetcher = None
 
-        if pred_graph is not None:
+        if prefetcher is not None and pred_graph is not None:
             tgt_key, top_idx, top_probs, thresh = pred_graph
             if top_probs is not None:
                 mx.eval(indices, top_idx, top_probs)
@@ -148,23 +147,19 @@ class PagedSwitchGLU(nn.Module):
             else:
                 mx.eval(indices, top_idx)
                 pred_eids = list(dict.fromkeys(int(e) for e in top_idx.reshape(-1).tolist()))
-            self.prefetcher.submit_predicted(tgt_key, pred_eids)
+            prefetcher.submit_predicted(tgt_key, pred_eids)
 
         idx_flat = [int(e) for e in indices.reshape(-1).tolist()]
         unique_eids = list(dict.fromkeys(idx_flat))
-        if use_prefetch:
-            self.prefetcher.record_actual_usage(self.layer_key, unique_eids)
-
         cap = self.slot_bank.capacities[self.layer_key]
+        chunks = self.slot_bank.fetch_slot_chunks(
+            self.layer_key, unique_eids, on_eviction_needed=on_evict, prefetcher=prefetcher
+        )
 
         # Fast path (100% of decode T=1 and MTP verification T=2..5):
         # All unique experts live in pre-allocated LayerSlotBank -> 3 fused mx.gather_qmm calls!
         if len(unique_eids) <= cap:
-            bank, eid_to_slot = next(
-                self.slot_bank.fetch_slot_chunks(
-                    self.layer_key, unique_eids, on_eviction_needed=on_evict
-                )
-            )
+            bank, eid_to_slot = next(chunks)
             slot_indices = mx.array(
                 [eid_to_slot[e] for e in idx_flat], dtype=mx.uint32
             ).reshape(B, S, K)
@@ -183,9 +178,7 @@ class PagedSwitchGLU(nn.Module):
         y_parts: list[mx.array] = []
         flat_positions: list[int] = []
 
-        for bank, chunk_map in self.slot_bank.fetch_slot_chunks(
-            self.layer_key, unique_eids, on_eviction_needed=on_evict
-        ):
+        for bank, chunk_map in chunks:
             tok_ids: list[int] = []
             slot_ids: list[int] = []
             for eid, slot_idx in chunk_map.items():
