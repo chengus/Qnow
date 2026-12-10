@@ -157,6 +157,12 @@ def main() -> None:
         choices=["ab", "ablation", "all"],
         help="Which benchmark suite to run (default: all)",
     )
+    parser.add_argument(
+        "--only",
+        type=str,
+        default=None,
+        help="Comma-separated ablation config numbers to run, e.g. '6,7' (default: all 1..7)",
+    )
     parser.add_argument("--ram-budget", type=float, default=6.0, help="Target RAM cap in GiB (default: 6.0)")
     parser.add_argument("--max-tokens", type=int, default=128, help="Tokens to generate per config (default: 128)")
     parser.add_argument("--draft-k", type=int, default=3, help="MTP draft length k* (default: 3)")
@@ -259,6 +265,7 @@ def main() -> None:
         nonlocal baseline_tokens
         gc.collect()
         mx.clear_cache()
+        mx.reset_peak_memory()
         swap_before = get_swap_used_mib()
 
         per_layer = (
@@ -339,6 +346,7 @@ def main() -> None:
         greedy_exact_match = gen_ids == baseline_tokens
 
         active_mib = mx.get_active_memory() / MIB
+        peak_mlx_mib = mx.get_peak_memory() / MIB
         peak_rss_mib = get_peak_rss_mib()
         swap_after = get_swap_used_mib()
         swap_delta = (swap_after - swap_before) if (swap_before >= 0 and swap_after >= 0) else None
@@ -367,6 +375,7 @@ def main() -> None:
             "mtp_stats": mtp_summary,
             "greedy_exact_match": greedy_exact_match,
             "mlx_active_mib": round(active_mib, 1),
+            "mlx_peak_mib": round(peak_mlx_mib, 1),
             "peak_rss_mib": round(peak_rss_mib, 1),
             "swap_delta_mib": round(swap_delta, 1) if swap_delta is not None else None,
         }
@@ -380,8 +389,8 @@ def main() -> None:
             )
         print(
             f"  {name:<30} | {tok_s:5.2f} tok/s | hit={c_stats['hit_rate_pct']:5.2f}% | "
-            f"SSD={total_ssd_mib_tok:6.1f} MiB/t | match={'OK' if greedy_exact_match else 'DIFF'} | "
-            f"swap={swap_delta:+.0f} MiB{extra}"
+            f"SSD={total_ssd_mib_tok:6.1f} MiB/t | peak={peak_mlx_mib/1024:.2f}G | "
+            f"match={'OK' if greedy_exact_match else 'DIFF'} | swap={swap_delta:+.0f} MiB{extra}"
         )
         return res
 
@@ -442,14 +451,24 @@ def main() -> None:
         print("\n" + "=" * 96)
         print(f"Phase 4 Task 4 — Full Ablation Benchmark (budget={args.ram_budget:.1f} GiB, k*={args.draft_k})")
         print("=" * 96)
+        only_set = (
+            {int(x.strip()) for x in args.only.split(",") if x.strip()}
+            if args.only is not None
+            else None
+        )
+        all_specs = [
+            (1, "1_lru_k0_uniform", dict(policy="lru", use_non_uniform=False, use_eviction_rt=False, prefetch_mode=None, use_mtp=False)),
+            (2, "2_lrfu_k0_nonuniform", dict(policy="lrfu", use_non_uniform=True, use_eviction_rt=False, prefetch_mode=None, use_mtp=False)),
+            (3, "3_s3fifo_k0_nonuniform", dict(policy="s3fifo", use_non_uniform=True, use_eviction_rt=False, prefetch_mode=None, use_mtp=False)),
+            (4, "4_learned_evict_k0", dict(policy="learned", use_non_uniform=True, use_eviction_rt=True, prefetch_mode=None, use_mtp=False)),
+            (5, f"5_plus_prefetch_{best_prefetch_mode}_k0", dict(policy="learned", use_non_uniform=True, use_eviction_rt=True, prefetch_mode=best_prefetch_mode, use_mtp=False)),
+            (6, f"6_live_mtp_k{args.draft_k}_learned", dict(policy="learned", use_non_uniform=True, use_eviction_rt=True, prefetch_mode=None, use_mtp=True)),
+            (7, f"7_full_mtp_k{args.draft_k}_prefetch", dict(policy="learned", use_non_uniform=True, use_eviction_rt=True, prefetch_mode=best_prefetch_mode, use_mtp=True)),
+        ]
         ablation_runs = [
-            run_config("1_lru_k0_uniform", policy="lru", use_non_uniform=False, use_eviction_rt=False, prefetch_mode=None, use_mtp=False),
-            run_config("2_lrfu_k0_nonuniform", policy="lrfu", use_non_uniform=True, use_eviction_rt=False, prefetch_mode=None, use_mtp=False),
-            run_config("3_s3fifo_k0_nonuniform", policy="s3fifo", use_non_uniform=True, use_eviction_rt=False, prefetch_mode=None, use_mtp=False),
-            run_config("4_learned_evict_k0", policy="learned", use_non_uniform=True, use_eviction_rt=True, prefetch_mode=None, use_mtp=False),
-            run_config(f"5_plus_prefetch_{best_prefetch_mode}_k0", policy="learned", use_non_uniform=True, use_eviction_rt=True, prefetch_mode=best_prefetch_mode, use_mtp=False),
-            run_config(f"6_live_mtp_k{args.draft_k}_learned", policy="learned", use_non_uniform=True, use_eviction_rt=True, prefetch_mode=None, use_mtp=True),
-            run_config(f"7_full_mtp_k{args.draft_k}_prefetch", policy="learned", use_non_uniform=True, use_eviction_rt=True, prefetch_mode=best_prefetch_mode, use_mtp=True),
+            run_config(name, **cfg)
+            for idx, name, cfg in all_specs
+            if only_set is None or idx in only_set
         ]
         results["ablation"] = ablation_runs
 

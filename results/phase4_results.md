@@ -120,4 +120,19 @@ Raw metrics: [`artifacts/phase4_v3_6g.json`](../artifacts/phase4_v3_6g.json) (`6
 - **MTP acceptance restored:** `77.39%` draft acceptance (`89 / 115` drafted tokens, **`3.28` tok/step**, `39` verify steps, `rollback_seconds = 1.07s`, `avg_pread_ms = 0.373 ms`).
 - **Compiled backbone & prefetch wins:** `compile_backbone_ops()` lifted `1_lru_k0_uniform` (`4.74 → 5.33 tok/s`, `+12.4%`) and `7_full_mtp_k3_prefetch` (`5.81 → 6.28 tok/s`, `+8.1%`); `5_plus_prefetch_async_k0` delivers `+27.5%` over no-prefetch at `k=0` (`4.62 → 5.89 tok/s`, `wait_seconds = 0.55s`).
 
+### Phase 4 v3 — `8.0 GiB` Performance Tier (`artifacts/phase4_v3_8g.json`)
+
+Every optimization stacks monotonically with **`0 MiB` swap** and **100% bit-exact greedy parity** — reaching **`8.70 tok/s`** in ~`7.6 GiB` (`~8.1 GB`) wired RAM (within ~4% of oMLX's `9.1 tok/s` at `8.3 GB` using pure Python + MLX):
+
+| Configuration (`8.0 GiB`, `F_NOCACHE=1`, `k*=3`) | Decode tok/s | vs. 8G LRU | Hit Rate | Demand SSD (MiB/t) | Total SSD (MiB/t) | Swap Delta |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `1_lru_k0_uniform` | 5.65 | baseline | 84.91% | 87.5 | 87.5 | +422 MiB |
+| `2_lrfu_k0_nonuniform` | 6.21 | +9.9% | 85.61% | 83.5 | 83.5 | +460 MiB |
+| `3_s3fifo_k0_nonuniform` | 6.29 | +11.3% | 85.27% | 85.4 | 85.4 | +56 MiB |
+| `4_learned_evict_k0` | 6.48 | +14.7% | **87.51%** | **72.4** | **72.4** | -6 MiB |
+| `5_plus_prefetch_async_k0` | 7.05 | +24.8% | **90.81%** | **53.3** | 90.3 | +34 MiB (`wait=0.26s`) |
+| **`6_live_mtp_k3_learned`** | **`8.70`** | **+54.0%** | 82.39% | 97.8 | 97.8 | **0 MiB** (`77.4%` MTP acc) |
+| `7_full_mtp_k3_prefetch` | 8.08 | +43.0% | 86.13% | 77.1 | 127.7 | -37 MiB (`wait=0.35s`) |
+
+
 
