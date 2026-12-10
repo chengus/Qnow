@@ -14,8 +14,9 @@ Supports:
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
 from dataclasses import dataclass, field
 import fcntl
 import json
@@ -27,6 +28,7 @@ import time
 from typing import Any, Iterator
 
 import mlx.core as mx
+import numpy as np
 
 
 MIB = 1024**2
@@ -179,13 +181,177 @@ class LRFUPolicy(EvictionPolicy):
         self._entries.clear()
 
 
-def make_policy(name: str, *, lrfu_lambda: float = 0.01) -> EvictionPolicy:
+class S3FIFOPolicy(EvictionPolicy):
+    """S3-FIFO eviction policy (Yang et al., SOSP '23) with O(1) operations."""
+
+    def __init__(self, capacity: int = 36, *, small_ratio: float = 0.1) -> None:
+        self._cap = max(8, int(capacity))
+        self._s_cap = max(1, int(round(self._cap * small_ratio)))
+        self._g_cap = self._cap
+        self._small: deque[int] = deque()
+        self._main: deque[int] = deque()
+        self._ghost: OrderedDict[int, None] = OrderedDict()
+        self._freq: dict[int, int] = {}
+
+    def on_access(self, expert_id: int) -> None:
+        if expert_id in self._freq:
+            if self._freq[expert_id] < 3:
+                self._freq[expert_id] += 1
+            return
+        self._freq[expert_id] = 0
+        if expert_id in self._ghost:
+            del self._ghost[expert_id]
+            self._main.append(expert_id)
+        else:
+            self._small.append(expert_id)
+
+    def select_victim(self, pinned: set[int]) -> int:
+        # 1. Evict from Small queue if above target size
+        while len(self._small) > self._s_cap:
+            rotations = 0
+            while self._small and rotations < len(self._small):
+                v = self._small.popleft()
+                if v not in self._freq:
+                    continue
+                if v in pinned:
+                    self._small.append(v)
+                    rotations += 1
+                    continue
+                if self._freq[v] > 0:
+                    self._freq[v] = 0
+                    self._main.append(v)
+                else:
+                    self._ghost[v] = None
+                    if len(self._ghost) > self._g_cap:
+                        self._ghost.popitem(last=False)
+                    return v
+            break
+
+        # 2. Evict from Main queue (clock/second-chance)
+        max_iters = max(4 * len(self._main) + 4, 8)
+        for _ in range(max_iters):
+            if not self._main:
+                break
+            v = self._main.popleft()
+            if v not in self._freq:
+                continue
+            if v in pinned:
+                self._main.append(v)
+                continue
+            if self._freq[v] > 0:
+                self._freq[v] -= 1
+                self._main.append(v)
+            else:
+                return v
+
+        # 3. Fallback: evict any non-pinned from Small queue
+        for _ in range(len(self._small)):
+            v = self._small.popleft()
+            if v not in self._freq:
+                continue
+            if v in pinned:
+                self._small.append(v)
+                continue
+            self._ghost[v] = None
+            if len(self._ghost) > self._g_cap:
+                self._ghost.popitem(last=False)
+            return v
+
+        # 4. Last-resort scan
+        for eid in self._freq:
+            if eid not in pinned:
+                return eid
+        raise RuntimeError("All cached slots are pinned; cannot select an eviction victim.")
+
+    def remove(self, expert_id: int) -> None:
+        self._freq.pop(expert_id, None)
+
+    def clear(self) -> None:
+        self._small.clear()
+        self._main.clear()
+        self._ghost.clear()
+        self._freq.clear()
+
+
+class LearnedEvictionPolicy(EvictionPolicy):
+    """Phase 3 Goal #2 hybrid eviction policy: EMA(h_L) reuse head + LRFU CRF."""
+
+    def __init__(self, *, w_ctx: float = 0.6, decay_lambda: float = 0.01) -> None:
+        self.w_ctx = float(w_ctx)
+        self.w_crf = 1.0 - self.w_ctx
+        self.decay_lambda = float(decay_lambda)
+        self._clock: int = 0
+        self._entries: dict[int, tuple[float, int]] = {}
+        self._p_ctx: np.ndarray | None = None
+
+    def set_context_scores(self, p_ctx: np.ndarray) -> None:
+        """Update predicted reuse probabilities `(256,)` for the current token/step."""
+        self._p_ctx = p_ctx
+
+    def _decayed(self, score: float, last_t: int) -> float:
+        dt = self._clock - last_t
+        if dt <= 0:
+            return score
+        return score * math.pow(0.5, self.decay_lambda * dt)
+
+    def on_access(self, expert_id: int) -> None:
+        self._clock += 1
+        prev = self._entries.get(expert_id)
+        if prev is None:
+            self._entries[expert_id] = (1.0, self._clock)
+        else:
+            self._entries[expert_id] = (self._decayed(prev[0], prev[1]) + 1.0, self._clock)
+
+    def select_victim(self, pinned: set[int]) -> int:
+        victim: int | None = None
+        min_keep = float("inf")
+        p_ctx = self._p_ctx
+        w_ctx = self.w_ctx
+        w_crf = self.w_crf
+        for eid, (score, last_t) in self._entries.items():
+            if eid in pinned:
+                continue
+            crf = self._decayed(score, last_t)
+            if p_ctx is not None:
+                crf_norm = crf / (1.0 + crf)
+                keep = w_crf * crf_norm + w_ctx * float(p_ctx[eid])
+            else:
+                keep = crf
+            if keep < min_keep:
+                min_keep = keep
+                victim = eid
+        if victim is None:
+            raise RuntimeError("All cached slots are pinned; cannot select an eviction victim.")
+        return victim
+
+    def remove(self, expert_id: int) -> None:
+        self._entries.pop(expert_id, None)
+
+    def clear(self) -> None:
+        self._clock = 0
+        self._entries.clear()
+        self._p_ctx = None
+
+
+def make_policy(
+    name: str,
+    *,
+    lrfu_lambda: float = 0.01,
+    capacity: int = 36,
+    w_ctx: float = 0.6,
+) -> EvictionPolicy:
     low = name.strip().lower()
     if low == "lru":
         return LRUPolicy()
     if low == "lrfu":
         return LRFUPolicy(decay_lambda=lrfu_lambda)
-    raise ValueError(f"Unknown eviction policy {name!r}. Choose 'lru' or 'lrfu'.")
+    if low in ("s3fifo", "s3-fifo"):
+        return S3FIFOPolicy(capacity=capacity)
+    if low == "learned":
+        return LearnedEvictionPolicy(w_ctx=w_ctx, decay_lambda=lrfu_lambda)
+    raise ValueError(
+        f"Unknown eviction policy {name!r}. Choose 'lru', 'lrfu', 's3fifo', or 'learned'."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -341,6 +507,59 @@ def compute_slots_per_layer(
     return max(min_slots_per_layer, min(256, slots))
 
 
+def load_non_uniform_slots(
+    phase2_json_path: str | Path,
+    ram_budget_gib: float,
+    *,
+    num_layers: int = 40,
+    include_mtp: bool = False,
+    mtp_slots: int = 32,
+) -> dict[str, int] | None:
+    """Scale Phase 2's learned non-uniform per-layer slot distribution to `ram_budget_gib`."""
+    path = Path(phase2_json_path)
+    if not path.exists():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    allocs = data.get("non_uniform_allocation", [])
+    if not allocs:
+        return None
+
+    # Compute exact target total slots for main layers
+    uni_cap = compute_slots_per_layer(
+        ram_budget_gib,
+        num_layers=num_layers + (1 if include_mtp else 0),
+        backbone_gib=2.87 if include_mtp else 2.82,
+    )
+    target_main_slots = uni_cap * num_layers
+    target_expert_gib = (target_main_slots * 1_900_544) / GIB
+
+    # Pick closest budget entry from Phase 2 and scale proportionally to exact total slots
+    closest = min(allocs, key=lambda x: abs(float(x["budget_gib"]) - target_expert_gib))
+    raw = [int(x) for x in closest["non_uniform_slots"]]
+    if len(raw) != num_layers:
+        return None
+
+    scale = target_main_slots / max(1, sum(raw))
+    scaled = [max(8, min(256, int(round(c * scale)))) for c in raw]
+    # Adjust rounding drift to match target_main_slots exactly
+    diff = target_main_slots - sum(scaled)
+    idx = 0
+    while diff != 0 and idx < num_layers * 8:
+        l = idx % num_layers
+        if diff > 0 and scaled[l] < 256:
+            scaled[l] += 1
+            diff -= 1
+        elif diff < 0 and scaled[l] > 8:
+            scaled[l] -= 1
+            diff += 1
+        idx += 1
+
+    out = {str(i): scaled[i] for i in range(num_layers)}
+    if include_mtp:
+        out["mtp.0"] = max(8, min(256, mtp_slots if mtp_slots else uni_cap))
+    return out
+
+
 class ExpertSlotBank:
     """Fixed-capacity per-layer unified-memory cache for routed MoE experts."""
 
@@ -353,11 +572,13 @@ class ExpertSlotBank:
         ram_budget_gib: float = 6.0,
         policy: str = "lru",
         lrfu_lambda: float = 0.01,
+        w_ctx: float = 0.6,
         layer_keys: list[str] | None = None,
     ) -> None:
         self.store = store
         self.policy_name = policy
         self.lrfu_lambda = lrfu_lambda
+        self.w_ctx = w_ctx
         keys = layer_keys if layer_keys is not None else [k for k in store.layer_keys if not k.startswith("mtp.")]
 
         if per_layer_slots is not None:
@@ -375,9 +596,33 @@ class ExpertSlotBank:
         # Fixed-capacity per-layer tables: expert_id -> ExpertWeights
         self._slots: dict[str, dict[int, ExpertWeights]] = {k: {} for k in keys}
         self._policies: dict[str, EvictionPolicy] = {
-            k: make_policy(policy, lrfu_lambda=lrfu_lambda) for k in keys
+            k: make_policy(policy, lrfu_lambda=lrfu_lambda, capacity=self.capacities[k], w_ctx=w_ctx)
+            for k in keys
         }
         self.stats = CacheStats()
+
+    def has_expert(self, layer_key: str, expert_id: int) -> bool:
+        return expert_id in self._slots[layer_key]
+
+    def set_context_scores(self, layer_key: str, p_ctx: np.ndarray) -> None:
+        pol = self._policies.get(layer_key)
+        if isinstance(pol, LearnedEvictionPolicy):
+            pol.set_context_scores(p_ctx)
+
+    def insert_prefetched(
+        self,
+        layer_key: str,
+        expert_id: int,
+        weights: ExpertWeights,
+        *,
+        pinned: set[int] | None = None,
+    ) -> bool:
+        """Insert a speculatively prefetched expert if not already resident."""
+        table = self._slots[layer_key]
+        if expert_id in table:
+            return False
+        self._insert(layer_key, expert_id, weights, pinned or set())
+        return True
 
     @property
     def total_capacity_slots(self) -> int:

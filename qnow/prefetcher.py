@@ -1,0 +1,357 @@
+"""Phase 4 Task 2 — Async SSD Prefetcher & Live Predictor Runtimes (`qnow/prefetcher.py`).
+
+Provides:
+- `PosixPreadPool`: `ctypes` wrapper around `libc.pread()` using a fixed pool of
+  pre-allocated staging buffers (releases the Python GIL during NVMe I/O and
+  avoids per-expert 1.8125 MiB heap allocations).
+- `PrefetchPredictorRuntime`: loads trained fp16 Goal #1 MLPs (`prefetch_d{d}.npz`)
+  and runs `alpha * (h_L @ W_{L+d}^T) + MLP_L(h_L)` in MLX (~20 us/layer).
+- `EvictionPredictorRuntime`: loads trained fp16 Goal #2 heads (`eviction_head.npz`),
+  maintains per-layer rolling `EMA(h_L)`, and outputs `p_ctx` `(256,)` (~15 us/layer).
+- `AsyncExpertPrefetcher`: deduplicated vertical lookahead prefetcher supporting
+  both `pipeline_mode="async"` (overlapped NVMe DMA + Metal GPU) and
+  `pipeline_mode="serialized"` (strictly serialized parallel `pread` -> GPU)
+  for Phase 4 Task 3's Apple Silicon memory-controller A/B test.
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import Future, ThreadPoolExecutor
+import ctypes
+import ctypes.util
+from dataclasses import dataclass
+from pathlib import Path
+import queue
+import time
+from typing import Any
+
+import numpy as np
+
+from qnow.cache import ExpertSlotBank, ExpertWeights
+
+MIB = 1024**2
+
+
+# ---------------------------------------------------------------------------
+# GIL-Free ctypes POSIX pread() Pool with Pre-Allocated Staging Buffers
+# ---------------------------------------------------------------------------
+
+
+def _load_libc_pread() -> Any:
+    libc_name = ctypes.util.find_library("c") or "libc.dylib"
+    libc = ctypes.CDLL(libc_name, use_errno=True)
+    pread_fn = libc.pread
+    pread_fn.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64]
+    pread_fn.restype = ctypes.c_ssize_t
+    return pread_fn
+
+
+class PosixPreadPool:
+    """Thread pool performing GIL-free `libc.pread()` into reusable staging buffers."""
+
+    def __init__(
+        self,
+        expert_bytes: int,
+        *,
+        num_threads: int = 4,
+        num_staging_buffers: int = 32,
+    ) -> None:
+        self.expert_bytes = int(expert_bytes)
+        self._pread = _load_libc_pread()
+        self._pool = ThreadPoolExecutor(max_workers=max(1, int(num_threads)))
+        self._buf_queue: queue.Queue[ctypes.Array[ctypes.c_char]] = queue.Queue()
+        for _ in range(max(num_threads * 2, int(num_staging_buffers))):
+            self._buf_queue.put(ctypes.create_string_buffer(self.expert_bytes))
+
+    def pread_raw(
+        self,
+        fd: int,
+        offset: int,
+    ) -> bytes:
+        """Read one expert via GIL-free `libc.pread()` (no MLX calls on worker thread)."""
+        buf = self._buf_queue.get()
+        try:
+            n = self._pread(fd, ctypes.addressof(buf), self.expert_bytes, offset)
+            if n != self.expert_bytes:
+                err = ctypes.get_errno()
+                raise OSError(err, f"libc.pread short read: {n} != {self.expert_bytes} (errno={err})")
+            return buf.raw
+        finally:
+            self._buf_queue.put(buf)
+
+    def submit(
+        self,
+        fd: int,
+        offset: int,
+    ) -> Future[bytes]:
+        return self._pool.submit(self.pread_raw, fd, offset)
+
+    def close(self) -> None:
+        self._pool.shutdown(wait=False)
+
+
+# ---------------------------------------------------------------------------
+# Live MLX Predictor Runtimes (Goal #1 Prefetch + Goal #2 Eviction)
+# ---------------------------------------------------------------------------
+
+
+class PrefetchPredictorRuntime:
+    """Fast MLX inference wrapper for Phase 3 Goal #1 (`prefetch_d{d}.npz`)."""
+
+    def __init__(
+        self,
+        weights_path: str | Path,
+        model: Any,
+        *,
+        depth: int = 1,
+    ) -> None:
+        import mlx.core as mx
+
+        self.depth = int(depth)
+        self.num_layers = len(model.layers)
+        self._layers: dict[int, tuple[Any, Any, Any, Any, Any, Any, Any, Any]] = {}
+
+        with np.load(weights_path) as npz:
+            for src_l in range(self.num_layers - self.depth):
+                tgt_l = src_l + self.depth
+                prefix = f"L{src_l:02d}."
+                if f"{prefix}fc1.weight" not in npz:
+                    continue
+                fc1_w = mx.array(npz[f"{prefix}fc1.weight"], dtype=mx.float16)
+                fc1_b = mx.array(npz[f"{prefix}fc1.bias"], dtype=mx.float16)
+                ln_w = mx.array(npz[f"{prefix}ln.weight"], dtype=mx.float16)
+                ln_b = mx.array(npz[f"{prefix}ln.bias"], dtype=mx.float16)
+                fc2_w = mx.array(npz[f"{prefix}fc2.weight"], dtype=mx.float16)
+                fc2_b = mx.array(npz[f"{prefix}fc2.bias"], dtype=mx.float16)
+                alpha = mx.array(npz[f"{prefix}alpha"], dtype=mx.float16)
+                # Reuse already-resident target router weight (0 extra RAM)
+                w_tgt = model.layers[tgt_l].mlp.gate.weight.astype(mx.float16)
+                mx.eval(fc1_w, fc1_b, ln_w, ln_b, fc2_w, fc2_b, alpha, w_tgt)
+                self._layers[src_l] = (fc1_w, fc1_b, ln_w, ln_b, fc2_w, fc2_b, alpha, w_tgt)
+
+    def predict_top_m(self, src_l: int, x: Any, *, m: int = 10) -> list[int]:
+        """Predict deduplicated union of top-`m` experts for `src_l + depth`."""
+        params = self._layers.get(src_l)
+        if params is None:
+            return []
+        import mlx.core as mx
+        import mlx.nn as nn
+
+        fc1_w, fc1_b, ln_w, ln_b, fc2_w, fc2_b, alpha, w_tgt = params
+        x_2d = x.reshape(-1, x.shape[-1]).astype(mx.float16)
+        h = x_2d @ fc1_w.T + fc1_b
+        h = mx.fast.layer_norm(h, ln_w, ln_b, 1e-5)
+        h = nn.silu(h)
+        logits = (x_2d @ w_tgt.T) * alpha + (h @ fc2_w.T + fc2_b)
+        top_idx = mx.argpartition(-logits, m - 1, axis=-1)[..., :m]
+        mx.eval(top_idx)
+        flat = top_idx.reshape(-1).tolist()
+        return list(dict.fromkeys(int(e) for e in flat))
+
+
+class EvictionPredictorRuntime:
+    """Fast MLX inference wrapper for Phase 3 Goal #2 (`eviction_head.npz`)."""
+
+    def __init__(
+        self,
+        weights_path: str | Path,
+        *,
+        num_layers: int = 40,
+        ema_beta: float = 0.90,
+    ) -> None:
+        import mlx.core as mx
+
+        self.num_layers = int(num_layers)
+        self.ema_beta = float(ema_beta)
+        self._ema: list[Any | None] = [None] * self.num_layers
+        self._layers: dict[int, tuple[Any, Any, Any, Any, Any, Any]] = {}
+
+        with np.load(weights_path) as npz:
+            for l in range(self.num_layers):
+                prefix = f"L{l:02d}."
+                if f"{prefix}fc1.weight" not in npz:
+                    continue
+                fc1_w = mx.array(npz[f"{prefix}fc1.weight"], dtype=mx.float16)
+                fc1_b = mx.array(npz[f"{prefix}fc1.bias"], dtype=mx.float16)
+                ln_w = mx.array(npz[f"{prefix}ln.weight"], dtype=mx.float16)
+                ln_b = mx.array(npz[f"{prefix}ln.bias"], dtype=mx.float16)
+                fc2_w = mx.array(npz[f"{prefix}fc2.weight"], dtype=mx.float16)
+                fc2_b = mx.array(npz[f"{prefix}fc2.bias"], dtype=mx.float16)
+                mx.eval(fc1_w, fc1_b, ln_w, ln_b, fc2_w, fc2_b)
+                self._layers[l] = (fc1_w, fc1_b, ln_w, ln_b, fc2_w, fc2_b)
+
+    def reset(self) -> None:
+        self._ema = [None] * self.num_layers
+
+    def update_and_predict(self, layer_idx: int, x: Any) -> np.ndarray:
+        """Update layer `layer_idx`'s rolling `EMA(h_L)` and return `p_ctx` `(256,)`."""
+        import mlx.core as mx
+        import mlx.nn as nn
+
+        x_2d = x.reshape(-1, x.shape[-1]).astype(mx.float16)
+        # For T > 1 batches, summarize with mean hidden state before EMA update
+        x_cur = x_2d[0] if x_2d.shape[0] == 1 else mx.mean(x_2d, axis=0)
+        prev = self._ema[layer_idx]
+        if prev is None:
+            ema = x_cur
+        else:
+            ema = self.ema_beta * prev + (1.0 - self.ema_beta) * x_cur
+        self._ema[layer_idx] = ema
+
+        fc1_w, fc1_b, ln_w, ln_b, fc2_w, fc2_b = self._layers[layer_idx]
+        h = ema[None, :] @ fc1_w.T + fc1_b
+        h = mx.fast.layer_norm(h, ln_w, ln_b, 1e-5)
+        h = nn.silu(h)
+        probs = mx.sigmoid(h @ fc2_w.T + fc2_b)[0]
+        mx.eval(probs, ema)
+        return np.asarray(probs, dtype=np.float32)
+
+
+# ---------------------------------------------------------------------------
+# Async / Serialized Vertical Expert Prefetcher
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class PrefetchStats:
+    submitted: int = 0
+    inserted: int = 0
+    useful: int = 0
+    wasted: int = 0
+    bytes_prefetched: int = 0
+    predict_seconds: float = 0.0
+    wait_seconds: float = 0.0
+
+    def reset(self) -> None:
+        self.submitted = 0
+        self.inserted = 0
+        self.useful = 0
+        self.wasted = 0
+        self.bytes_prefetched = 0
+        self.predict_seconds = 0.0
+        self.wait_seconds = 0.0
+
+    def summary(self) -> dict[str, Any]:
+        total_eval = self.useful + self.wasted
+        precision = (100.0 * self.useful / total_eval) if total_eval > 0 else 0.0
+        return {
+            "submitted": self.submitted,
+            "inserted": self.inserted,
+            "useful": self.useful,
+            "wasted": self.wasted,
+            "precision_pct": round(precision, 2),
+            "prefetched_mib": round(self.bytes_prefetched / MIB, 2),
+            "predict_seconds": round(self.predict_seconds, 3),
+            "wait_seconds": round(self.wait_seconds, 3),
+        }
+
+
+class AsyncExpertPrefetcher:
+    """Vertical layer `L -> L+d` SSD prefetcher supporting async vs serialized A/B modes."""
+
+    def __init__(
+        self,
+        slot_bank: ExpertSlotBank,
+        predictor: PrefetchPredictorRuntime,
+        *,
+        prefetch_m: int = 10,
+        pipeline_mode: str = "async",
+        io_threads: int = 4,
+        max_batch_tokens: int = 8,
+    ) -> None:
+        if pipeline_mode not in ("async", "serialized"):
+            raise ValueError(f"pipeline_mode must be 'async' or 'serialized', got {pipeline_mode!r}")
+        self.slot_bank = slot_bank
+        self.predictor = predictor
+        self.depth = predictor.depth
+        self.prefetch_m = int(prefetch_m)
+        self.pipeline_mode = pipeline_mode
+        self.max_batch_tokens = int(max_batch_tokens)
+
+        self._pool = PosixPreadPool(
+            slot_bank.store.expert_bytes,
+            num_threads=io_threads,
+            num_staging_buffers=max(24, prefetch_m * 4),
+        )
+        # layer_key -> {expert_id: Future[bytes]}
+        self._inflight: dict[str, dict[int, Future[bytes]]] = {}
+        # layer_key -> set of expert_ids inserted by prefetch right before this layer ran
+        self._recently_prefetched: dict[str, set[int]] = {}
+        self.stats = PrefetchStats()
+
+    def trigger_from_layer(self, src_l: int, x: Any) -> None:
+        """Predict experts for `src_l + depth` and schedule deduplicated `pread()`s."""
+        tgt_l = src_l + self.depth
+        if tgt_l >= self.predictor.num_layers:
+            return
+        tgt_key = str(tgt_l)
+        if tgt_key not in self.slot_bank.capacities:
+            return
+
+        t0 = time.perf_counter()
+        pred_eids = self.predictor.predict_top_m(src_l, x, m=self.prefetch_m)
+        self.stats.predict_seconds += time.perf_counter() - t0
+
+        inflight_l = self._inflight.setdefault(tgt_key, {})
+        to_fetch = [
+            eid
+            for eid in pred_eids
+            if not self.slot_bank.has_expert(tgt_key, eid) and eid not in inflight_l
+        ]
+        if not to_fetch:
+            return
+
+        store = self.slot_bank.store
+        fd = store._fds[tgt_key]
+        ebytes = store.expert_bytes
+
+        for eid in to_fetch:
+            inflight_l[eid] = self._pool.submit(fd, eid * ebytes)
+        self.stats.submitted += len(to_fetch)
+        self.stats.bytes_prefetched += len(to_fetch) * ebytes
+
+        # In strictly serialized mode, finish all submitted preads BEFORE GPU continues
+        if self.pipeline_mode == "serialized":
+            self.consume_for_layer(tgt_key)
+
+    def consume_for_layer(self, layer_key: str) -> None:
+        """Await any in-flight prefetches for `layer_key` and materialize on main thread."""
+        inflight_l = self._inflight.pop(layer_key, None)
+        if not inflight_l:
+            return
+        t0 = time.perf_counter()
+        layout = self.slot_bank.store.layout
+        pinned = set(inflight_l.keys())
+        inserted_set = self._recently_prefetched.setdefault(layer_key, set())
+        for eid, fut in inflight_l.items():
+            raw_blob = fut.result()
+            ew = ExpertWeights.from_blob(raw_blob, layout)
+            if self.slot_bank.insert_prefetched(layer_key, eid, ew, pinned=pinned):
+                self.stats.inserted += 1
+                inserted_set.add(eid)
+        self.stats.wait_seconds += time.perf_counter() - t0
+
+    def record_actual_usage(self, layer_key: str, actual_eids: list[int]) -> None:
+        """Attribute previously prefetched experts for `layer_key` as useful vs wasted."""
+        pref = self._recently_prefetched.pop(layer_key, None)
+        if not pref:
+            return
+        actual = set(actual_eids)
+        u = len(pref & actual)
+        self.stats.useful += u
+        self.stats.wasted += len(pref) - u
+
+    def flush(self) -> None:
+        """Wait for and discard any remaining in-flight futures between sequences."""
+        for inflight_l in self._inflight.values():
+            for fut in inflight_l.values():
+                try:
+                    fut.result()
+                except Exception:
+                    pass
+        self._inflight.clear()
+        self._recently_prefetched.clear()
+
+    def close(self) -> None:
+        self.flush()
+        self._pool.close()

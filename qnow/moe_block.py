@@ -16,7 +16,7 @@ Design highlights:
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import Callable
+from typing import Any, Callable
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -34,11 +34,16 @@ class PagedSwitchGLU(nn.Module):
         slot_bank: ExpertSlotBank,
         *,
         trace_callback: Callable[[str, mx.array, mx.array], None] | None = None,
+        eviction_runtime: Any | None = None,
+        prefetcher: Any | None = None,
     ) -> None:
         super().__init__()
         self.layer_key = layer_key
         self.slot_bank = slot_bank
         self.trace_callback = trace_callback
+        self.eviction_runtime = eviction_runtime
+        self.prefetcher = prefetcher
+        self._layer_idx: int | None = int(layer_key) if layer_key.isdigit() else None
 
         q = slot_bank.store.quantization
         self.gate_bits = int(q["gate_proj"]["bits"])
@@ -98,11 +103,24 @@ class PagedSwitchGLU(nn.Module):
         K = indices.shape[-1]
         N = B * S
 
+        # Phase 4: update EMA(h_L) context scores for LearnedEvictionPolicy
+        if self.eviction_runtime is not None and self._layer_idx is not None:
+            p_ctx = self.eviction_runtime.update_and_predict(self._layer_idx, x)
+            self.slot_bank.set_context_scores(self.layer_key, p_ctx)
+
+        # Phase 4: consume any prefetched experts staged for this layer, and
+        # schedule vertical prefetch for layer L + d (skip during long prompt prefill)
+        if self.prefetcher is not None and self._layer_idx is not None and N <= self.prefetcher.max_batch_tokens:
+            self.prefetcher.consume_for_layer(self.layer_key)
+            self.prefetcher.trigger_from_layer(self._layer_idx, x)
+
         # Fast path: single-token decode (T = 1)
         if N == 1:
             x_1 = x.reshape(1, D)
             eids = [int(e) for e in indices.reshape(-1).tolist()]
             unique_eids = list(dict.fromkeys(eids))
+            if self.prefetcher is not None and self._layer_idx is not None:
+                self.prefetcher.record_actual_usage(self.layer_key, unique_eids)
             # For T=1, len(unique_eids) <= K (8) <= capacity, so fetch_chunks yields 1 dict
             weights_map: dict[int, ExpertWeights] = {}
             for chunk in self.slot_bank.fetch_chunks(self.layer_key, unique_eids):
@@ -121,6 +139,8 @@ class PagedSwitchGLU(nn.Module):
                 expert_positions[int(eid)].append((tok_i, k_j))
 
         unique_eids = list(expert_positions.keys())
+        if self.prefetcher is not None and self._layer_idx is not None and N <= self.prefetcher.max_batch_tokens:
+            self.prefetcher.record_actual_usage(self.layer_key, unique_eids)
         cap = self.slot_bank.capacities[self.layer_key]
         chunked = len(unique_eids) > cap
 
@@ -154,11 +174,19 @@ def attach_slot_bank(
     slot_bank: ExpertSlotBank,
     *,
     trace_callback: Callable[[str, mx.array, mx.array], None] | None = None,
+    eviction_runtime: Any | None = None,
+    prefetcher: Any | None = None,
 ) -> list[PagedSwitchGLU]:
     """Attach `PagedSwitchGLU` backed by `slot_bank` to every decoder layer of `model`."""
     blocks: list[PagedSwitchGLU] = []
     for idx, layer in enumerate(model.layers):
-        block = PagedSwitchGLU(str(idx), slot_bank, trace_callback=trace_callback)
+        block = PagedSwitchGLU(
+            str(idx),
+            slot_bank,
+            trace_callback=trace_callback,
+            eviction_runtime=eviction_runtime,
+            prefetcher=prefetcher,
+        )
         layer.mlp.switch_mlp = block
         blocks.append(block)
     return blocks

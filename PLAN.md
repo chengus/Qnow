@@ -118,16 +118,16 @@
 **Goal:** Wire live MTP drafting and the trained predictors into the batch-ready `mlx-lm` runtime, and optimize for real M1 Pro unified-memory / NVMe hardware behavior.
 
 **Tasks:**
-- [ ] 1. **Live MTP drafting & verification (`qnow/mtp.py`):**
+- [x] 1. **Live MTP drafting & verification (`qnow/mtp.py`):**
    * Load the ~80 MB MTP backbone into RAM (paging its 256 routed experts through the shared slot bank).
    * Draft $k^*$ candidate tokens (from Phase 2's sweep) and verify all $k^* + 1$ tokens in a single batched forward pass using the Phase 1 batch-ready `moe_block.py`, coalescing unique misses into parallel `pread()` calls.
-- [ ] 2. **Async SSD prefetcher (`qnow/prefetcher.py`):**
+- [x] 2. **Async SSD prefetcher (`qnow/prefetcher.py`):**
    * Pre-allocated staging buffers + lightweight background `pread()` worker (C/Cython or `ctypes` wrapper around POSIX `pread` / macOS `dispatch_io` to avoid Python GIL stalls).
    * Trigger layer $L+d$ prefetch right after layer $L$ computes $h_L$; deduplicate against experts already in the slot bank.
-- [ ] 3. **Apple Silicon memory-controller A/B test:**
+- [x] 3. **Apple Silicon memory-controller A/B test:**
    * Benchmark **overlapped async SSD DMA + Metal GPU compute** vs. **strictly serialized parallel `pread()` $\rightarrow$ GPU compute** (Apple Silicon's unified memory controller can experience DMA/GPU contention, as observed in `flash-moe`).
    * Keep whichever pipeline delivers higher real wall-clock tok/s.
-- [ ] 4. **Full ablation benchmark:**
+- [x] 4. **Full ablation benchmark:**
    * Compare: `LRU (k=0)` $\rightarrow$ `LRFU + per-layer budget` $\rightarrow$ `+ Live MTP` $\rightarrow$ `+ Learned Eviction` $\rightarrow$ `+ Learned Prefetch` on **tok/s**, **cache hit rate**, **SSD MB read per accepted token**, and **peak RSS**.
 
 **Exit Gate:** Measurable real-world tok/s and SSD-read-reduction win over baseline LRU/LRFU on the M1 Pro with swap $\approx 0$.
