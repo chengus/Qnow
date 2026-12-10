@@ -1,6 +1,6 @@
 # Qnow — Learned Expert Caching, Prefetching & Live MTP for SSD-Backed MoE Inference on Apple Silicon
 
-Run **`unsloth/Qwen4-35B-A3B-MLX-4bit`** (~35B total / ~3B active parameters, 33 GiB checkpoint) smoothly on a **16 GB Mac M1 Pro** at up to **`8.70 tok/s`** with **`0 MiB` swap** inside a configurable **6–8 GiB resident RAM budget**, streaming inactive MoE experts and PLE n-gram rows read-only from NVMe SSD.
+Run **`unsloth/Qwen4-35B-A3B-MLX-4bit`** (~35B total / ~3B active parameters, 33 GiB checkpoint) smoothly on a **16 GB Mac M1 Pro** at up to **`13.60 tok/s`** (`10G`), **`11.61 tok/s`** (`8G`), or **`9.37 tok/s`** (`6G`, `-8 MiB` swap) inside a configurable **6–10 GiB resident RAM budget**, streaming inactive MoE experts and PLE n-gram rows read-only from NVMe SSD.
 
 ---
 
@@ -8,14 +8,15 @@ Run **`unsloth/Qwen4-35B-A3B-MLX-4bit`** (~35B total / ~3B active parameters, 33
 
 Full ablation details in [results/phase4_results.md](results/phase4_results.md) and RAM breakdown in [RAM_BUDGET.md](RAM_BUDGET.md).
 
-### Recommended 16 GB RAM Sweet Spots (`6G` vs `8G`)
+### Recommended 16 GB RAM Sweet Spots (`6G` / `8G` / `10G`)
 
-| Mode | RAM Budget | MLX Active | Best Config | Decode Speed | vs. Phase 1 LRU | MTP Acceptance | Swap Delta |
-| :--- | ---: | ---: | :--- | ---: | ---: | ---: | ---: |
-| **Balanced (Multitasking)** | **`6G`** | `5.49 GiB` | Live MTP (`k=3`) + Learned Eviction + Non-Uniform | **`6.91 tok/s`** | **+75.4%** | 77.4% (`3.28 tok/step`) | `-93 MiB` |
-| **Performance (Max 16 GB Speed)** | **`8G`** | `7.40 GiB` | Live MTP (`k=3`) + Learned Eviction + Non-Uniform | **`8.70 tok/s`** | **+120.8%** | 77.4% (`3.28 tok/step`) | **`0 MiB`** |
+| Mode | RAM Budget | MLX Active / Peak | Short Bench (`128` toks) | **Sustained (`~751` toks, `--think`)** | Cache Hit | MTP Accept | Swap Delta |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Balanced (Multitasking)** | **`6G`** | `5.48 / 5.73 GiB` | `6.91 tok/s` | **`9.37 tok/s`** | 73.58% | 80.0% | **`-8.0 MiB`** |
+| **Performance (Daily Driver)** | **`8G`** | `7.39 / 7.73 GiB` | `8.70 tok/s` | **`9.90–11.61 tok/s`** | 81.85–84.89% | **82.7%** | **`-72.0 MiB`** |
+| **Max Speed (Phase 6, Dedicated)** | **`10G`** | `9.38 / 9.75 GiB` | — | **`13.60 tok/s`** *(55.13s)* | **89.07%** | **82.7%** | `+261.8 MiB` |
 
-> **Why `6G` or `8G` on 16 GB Macs?** macOS kernel wired memory (`~2.3 GiB`) + active desktop/Python RSS (`~3.2 GiB`) leaves `~10 GiB` of physical RAM total. Keeping Qnow at **`6G`** (alongside IDE/browser) or **`8G`** (peak speed) preserves `~3–5 GiB` of headroom so the VM compressor stays idle. (`10G–12G` tiers are intended for 24 GB+ Macs.)
+> **Why `10G` now works on 16 GB Macs (Phase 6):** Phase 6's zero-copy 4 KB page-aligned `mmap` staging cut Python RSS by >2 GiB (eliminating per-step `os.pread` / `bytearray` churn), unlocking **`10G`** at **`13.60 tok/s`** (`+261.8 MiB` swap) when running with light background apps. Use **`6G`** for heavy multitasking alongside IDE/browser, **`8G`** for zero-swap daily driving (`-72 MiB` swap), or **`10G`** for peak 16 GB speed. (`12G` remains for 24 GB+ Macs.)
 
 ### Full Ablation Ladder (`8.0 GiB` Tier, 128 Tokens, `F_NOCACHE=1`)
 

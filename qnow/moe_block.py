@@ -121,22 +121,38 @@ class PagedSwitchGLU(nn.Module):
             ev_rt = self.eviction_runtime
             on_evict = lambda: ev_rt.predict_scores(l_idx)
 
-        # Consume staged prefetches and trigger L+d prefetch (decode / MTP only)
-        if (
+        # Consume staged prefetches and co-evaluate L+d prediction with router indices (1 sync)
+        use_prefetch = (
             self.prefetcher is not None
             and self._layer_idx is not None
             and N <= self.prefetcher.max_batch_tokens
-        ):
+        )
+        pred_graph = None
+        if use_prefetch:
             self.prefetcher.consume_for_layer(self.layer_key)
-            self.prefetcher.trigger_from_layer(self._layer_idx, x)
+            pred_graph = self.prefetcher.build_prediction_for_layer(
+                self._layer_idx, x, batch_tokens=N
+            )
+
+        if pred_graph is not None:
+            tgt_key, top_idx, top_probs, thresh = pred_graph
+            if top_probs is not None:
+                mx.eval(indices, top_idx, top_probs)
+                flat_p_idx = top_idx.reshape(-1).tolist()
+                flat_p_val = top_probs.reshape(-1).tolist()
+                pred_eids = list(
+                    dict.fromkeys(
+                        int(e) for e, p in zip(flat_p_idx, flat_p_val) if float(p) >= thresh
+                    )
+                )
+            else:
+                mx.eval(indices, top_idx)
+                pred_eids = list(dict.fromkeys(int(e) for e in top_idx.reshape(-1).tolist()))
+            self.prefetcher.submit_predicted(tgt_key, pred_eids)
 
         idx_flat = [int(e) for e in indices.reshape(-1).tolist()]
         unique_eids = list(dict.fromkeys(idx_flat))
-        if (
-            self.prefetcher is not None
-            and self._layer_idx is not None
-            and N <= self.prefetcher.max_batch_tokens
-        ):
+        if use_prefetch:
             self.prefetcher.record_actual_usage(self.layer_key, unique_eids)
 
         cap = self.slot_bank.capacities[self.layer_key]
@@ -153,7 +169,9 @@ class PagedSwitchGLU(nn.Module):
                 [eid_to_slot[e] for e in idx_flat], dtype=mx.uint32
             ).reshape(B, S, K)
             x_in = mx.expand_dims(x, (-2, -3))  # (B, S, 1, 1, D)
-            return self._gather_glu(x_in, bank, slot_indices).squeeze(-2)
+            out = self._gather_glu(x_in, bank, slot_indices).squeeze(-2)
+            mx.async_eval(out)
+            return out
 
         # Long prompt prefill chunked path (len(unique_eids) > cap):
         x_flat = x.reshape(N, D)

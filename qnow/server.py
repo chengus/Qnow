@@ -384,9 +384,9 @@ class QnowEngine:
         from mlx_lm.sample_utils import make_sampler
 
         from qnow.mtp import (
-            _restore_hybrid_cache,
             _snapshot_hybrid_cache,
             _trim_kv_cache_to,
+            get_or_install_rollback_recorder,
             target_forward_with_hidden,
         )
 
@@ -403,6 +403,7 @@ class QnowEngine:
             self.slot_bank.stats.reset()
             target_cache = self.model.make_cache()
             mtp_cache = self.drafter.make_cache() if use_mtp_here else None
+            rollback_rec = get_or_install_rollback_recorder(self.model) if use_mtp_here else None
 
             embed_tokens = self.model.model.embed_tokens
             lm_head = (
@@ -487,11 +488,13 @@ class QnowEngine:
                             cur_tok = nxt
                         draft_total += k
 
-                        arr_snap, kv_snap = _snapshot_hybrid_cache(target_cache)
+                        _, kv_snap = _snapshot_hybrid_cache(target_cache)
                         verify_seq = [anchor_tok] + draft_ids
+                        rollback_rec.begin()
                         v_logits, v_h = target_forward_with_hidden(
                             self.model, mx.array([verify_seq], dtype=mx.int32), target_cache
                         )
+                        rollback_rec.end()
                         target_preds = [int(t) for t in mx.argmax(v_logits[0], axis=-1).tolist()]
                         mx.eval(v_h)
 
@@ -507,25 +510,21 @@ class QnowEngine:
                         n_total_acc = n_draft_acc + 1
 
                         if n_draft_acc < k:
-                            _restore_hybrid_cache(target_cache, arr_snap, kv_snap)
-                            _, sync_h = target_forward_with_hidden(
-                                self.model,
-                                mx.array([verify_seq[:n_total_acc]], dtype=mx.int32),
-                                target_cache,
-                            )
-                            anchor_h = sync_h[:, -1:, :]
-                            mx.eval(anchor_h)
+                            rollback_rec.rollback_to(target_cache, kv_snap, n_total_acc)
+                            rollback_rec.clear()
+                            anchor_h = v_h[:, n_draft_acc : n_draft_acc + 1, :]
                             _trim_kv_cache_to(mtp_cache, mtp_pre_off)
                             if n_draft_acc > 0:
                                 _ml, _ = self.drafter(
                                     mx.array([verify_seq[1 : n_draft_acc + 1]], dtype=mx.int32),
-                                    sync_h[:, :n_draft_acc, :],
+                                    v_h[:, :n_draft_acc, :],
                                     mtp_cache,
                                     embed_tokens=embed_tokens,
                                     lm_head=lm_head,
                                 )
                                 mx.eval(_ml)
                         else:
+                            rollback_rec.clear()
                             anchor_h = v_h[:, -1:, :]
                             _trim_kv_cache_to(mtp_cache, mtp_pre_off)
                             _ml, _ = self.drafter(

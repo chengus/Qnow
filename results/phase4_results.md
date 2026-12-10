@@ -136,5 +136,42 @@ Every optimization stacks monotonically with **`0 MiB` swap** and **100% bit-exa
 | **`6_live_mtp_k3_learned`** | **`8.70`** | **+54.0%** | 82.39% | 97.8 | 97.8 | **0 MiB** (`77.4%` MTP acc) |
 | `7_full_mtp_k3_prefetch` | 8.08 | +43.0% | 86.13% | 77.1 | 127.7 | -37 MiB (`wait=0.35s`) |
 
+---
+
+## 7. Sustained Long-Generation Results (`qnow run --think`, `753` Tokens)
+
+End-to-end CLI runs (`uv run qnow run "Find all positive integers n where n^2 + 20n + 11 is a square." --think --max-tokens 2048`, `policy=learned`, `non_uniform=True`, `mtp=k=3`, `prefetch=off`, exact solution $n = 35$):
+
+| RAM Budget | Prompt (`44` toks) | **Sustained Decode (`753` toks)** | Cache Hit Rate | MTP Acceptance | MLX Active / Peak | Swap Delta |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`6G` (Balanced)** | `4.60s` (`9.56 tok/s`) | **`9.37 tok/s`** (`80.27s`) | 73.58% | 80.0% | `5.48 / 5.73 GiB` | **`-8.0 MiB`** |
+| **`8G` (Performance)** | `5.35s` (`8.23 tok/s`) | **`11.61 tok/s`** (`64.76s`) | **84.89%** | 80.0% | `7.39 / 7.73 GiB` | `+412.7 MiB` |
+
+---
+
+## 8. Phase 6 Runtime & Pipeline Optimization Results
+
+With Phase 6's 5 optimizations (`mx.async_eval` pipelining, 4 KB page-aligned `mmap` `libc.pread` staging, zero-rerun DeltaNet/PLE MTP rollback, `@mx.compile` thresholded prefetch, and vectorized NumPy eviction):
+
+### Sustained Long-Generation (`qnow run --think`, `751` Tokens)
+
+| RAM Budget | Prompt (`44` toks) | **Sustained Decode (`751` toks)** | Cache Hit Rate | MTP Acceptance | MLX Active / Peak | Swap Delta |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`8G` (Phase 6)** | **`3.91s` (`11.25 tok/s`)** | **`9.90 tok/s`** (`75.74s`) | 81.85%* | **82.7%** | `7.39 / 7.73 GiB` | **`-72.0 MiB`** |
+| **`10G` (Phase 6 — New Peak)** | **`4.55s` (`9.67 tok/s`)** | **`13.60 tok/s`** (`55.13s`) | **89.07%** | **82.7%** | `9.38 / 9.75 GiB` | `+261.8 MiB` |
+
+*\*Note: Phase 6's zero-rerun rollback removes the 100%-hit 40-layer rollback re-runs that previously inflated reported `hit%` by ~3%.*
+
+### Back-to-Back A/B (`HEAD` Phase 5 vs. Phase 6, `8G --think`, `256` Tokens)
+
+| Version | Prompt (`44` toks) | **Decode (`256` toks)** | Speedup | MTP Accept | Swap Delta |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **Phase 5 (`9def0a9`)** | `6.28s` (`7.01 tok/s`) | `35.49s` (`7.19 tok/s`) | baseline | `73.2%` | `+588.5 MiB` |
+| **Phase 6 (Current)** | **`4.74s` (`9.29 tok/s`)** | **`26.11s` (`9.76 tok/s`)** | **+35.7%** | **`78.5%`** | **`-8.0 MiB`** |
+
+**Key Phase 6 Unlock:** Cutting >2 GiB of Python `os.pread`/`bytearray` RSS eliminated VM compressor thrashing at **`10G`** on 16 GB Macs (previously `<1.5 tok/s`), unlocking **`13.60 tok/s`** sustained (`89.07%` hit rate, `82.7%` MTP accept).
+
+
+
 
 

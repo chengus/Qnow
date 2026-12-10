@@ -242,6 +242,260 @@ def _trim_kv_cache_to(kv_cache: Any, target_offset: int) -> None:
         kv_cache.trim(cur - target_offset)
 
 
+class HybridRollbackRecorder:
+    """Zero-rerun MTP rollback for hybrid DeltaNet + Full-Attention + PLE caches.
+
+    During a batched verify pass (`S = k + 1`), records only the tiny causal
+    recurrence inputs (`conv_input`, `q, k, v, a, b`, `prev_state`, and PLE
+    conv/n-gram buffers, ~5 MiB transient). On draft rejection at `n_total_acc < S`:
+    - Full-attention `KVCache`s trim in O(1).
+    - DeltaNet `conv_state` and PLE `cache[2]` / `cache[3]` slice in O(1).
+    - Only the 30 tiny `gated_delta_update` recurrences replay on `[:n_total_acc]`
+      — completely eliminating the 40-layer target model rollback re-run while
+      preserving 100% bit-exact greedy parity.
+    """
+
+    def __init__(self) -> None:
+        self.active: bool = False
+        self._deltanet: list[tuple[Any, ...]] = []
+        self._ple_conv: list[tuple[Any, ...]] = []
+        self._ple_ngram: list[tuple[Any, ...]] = []
+
+    def begin(self) -> None:
+        self.clear()
+        self.active = True
+
+    def end(self) -> None:
+        self.active = False
+
+    def clear(self) -> None:
+        self.active = False
+        self._deltanet.clear()
+        self._ple_conv.clear()
+        self._ple_ngram.clear()
+
+    def rollback_to(
+        self,
+        cache: list[Any],
+        kv_offsets: list[tuple[int, int]],
+        n_total_acc: int,
+    ) -> None:
+        """Rewind hybrid cache from `S` verify tokens back to `n_total_acc` tokens."""
+        from mlx_lm.layers.recurrent import gated_delta_update
+
+        # 1. Trim all full-attention KVCaches (+ indexer KVCaches) in O(1)
+        for idx, prev_off in kv_offsets:
+            target_off = prev_off + n_total_acc
+            cur_off = int(cache[idx][0].offset)
+            trim_n = cur_off - target_off
+            if trim_n > 0:
+                cache[idx].trim(trim_n)
+
+        eval_list: list[mx.array] = []
+
+        # 2. Slice PLE conv_state (`cache[2]`) and n-gram history (`cache[3]`) in O(1)
+        for c, full, n_keep in self._ple_conv:
+            new_c2 = mx.contiguous(full[:, n_total_acc : n_total_acc + n_keep])
+            c[2] = new_c2
+            eval_list.append(new_c2)
+
+        for c, history, n_keep, eos in self._ple_ngram:
+            new_c3 = mx.contiguous(history[:, n_total_acc : n_total_acc + n_keep]) ^ eos
+            c[3] = new_c3
+            eval_list.append(new_c3)
+
+        # 3. Slice DeltaNet conv_state (`cache[0]`) + replay tiny SSM recurrence on `[:n_total_acc]`
+        for c, conv_input, q, k, v, a, b, prev_state, a_log, dt_bias, n_keep in self._deltanet:
+            new_c0 = mx.contiguous(conv_input[:, n_total_acc : n_total_acc + n_keep])
+            c[0] = new_c0
+            _, new_state = gated_delta_update(
+                q[:, :n_total_acc],
+                k[:, :n_total_acc],
+                v[:, :n_total_acc],
+                a=a[:, :n_total_acc],
+                b=b[:, :n_total_acc],
+                A_log=a_log,
+                dt_bias=dt_bias,
+                state=prev_state,
+                mask=None,
+                use_kernel=True,
+            )
+            c[1] = new_state
+            eval_list.append(new_c0)
+            eval_list.append(new_state)
+
+        if eval_list:
+            mx.eval(*eval_list)
+
+
+class _LinearAttnRecorderProxy(nn.Module):
+    """Class-level `__call__` proxy around `GatedDeltaNet` for zero-rerun MTP rollback."""
+
+    def __init__(
+        self,
+        inner: nn.Module,
+        recorder: HybridRollbackRecorder,
+        *,
+        gated_delta_update: Any,
+        normalize_qk: Any,
+        keep_last: Any,
+    ) -> None:
+        super().__init__()
+        object.__setattr__(self, "_inner", inner)
+        object.__setattr__(self, "_recorder", recorder)
+        object.__setattr__(self, "_gdu", gated_delta_update)
+        object.__setattr__(self, "_norm_qk", normalize_qk)
+        object.__setattr__(self, "_keep_last", keep_last)
+
+    def __getattr__(self, name: str) -> Any:
+        if name in ("_inner", "_recorder", "_gdu", "_norm_qk", "_keep_last"):
+            raise AttributeError(name)
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            return getattr(object.__getattribute__(self, "_inner"), name)
+
+    def __call__(
+        self,
+        x: mx.array,
+        mask: mx.array | None = None,
+        cache: Any | None = None,
+    ) -> mx.array:
+        rec = object.__getattribute__(self, "_recorder")
+        mod = object.__getattribute__(self, "_inner")
+        if not rec.active or cache is None or mask is not None:
+            return mod(x, mask=mask, cache=cache)
+
+        B, S, _ = x.shape
+        mixed_qkv = mod.in_proj_qkv(x)
+        z = mod.in_proj_z(x).reshape(B, S, mod.n_v, mod.dv)
+        b = mod.in_proj_b(x)
+        a = mod.in_proj_a(x)
+
+        conv_state = (
+            cache[0]
+            if cache[0] is not None
+            else mx.zeros((B, mod.conv_kernel_size - 1, mod.conv_dim), dtype=x.dtype)
+        )
+        conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
+        n_keep = mod.conv_kernel_size - 1
+        cache[0] = object.__getattribute__(self, "_keep_last")(
+            conv_input, n=n_keep, lengths=cache.lengths
+        )
+        conv_out = nn.silu(mod.conv1d(conv_input))
+
+        q, k, v = mx.split(conv_out, [mod.key_dim, 2 * mod.key_dim], axis=-1)
+        q = q.reshape(B, S, mod.n_k, mod.dk)
+        k = k.reshape(B, S, mod.n_k, mod.dk)
+        v = v.reshape(B, S, mod.n_v, mod.dv)
+        q, k = object.__getattribute__(self, "_norm_qk")(
+            q, k, inv_scale=mod.dk**-0.5, eps=1e-6
+        )
+
+        prev_state = cache[1]
+        rec._deltanet.append(
+            (cache, conv_input, q, k, v, a, b, prev_state, mod.A_log, mod.dt_bias, n_keep)
+        )
+        out, state = object.__getattribute__(self, "_gdu")(
+            q,
+            k,
+            v,
+            a=a,
+            b=b,
+            A_log=mod.A_log,
+            dt_bias=mod.dt_bias,
+            state=prev_state,
+            mask=None,
+            use_kernel=not mod.training,
+        )
+        cache[1] = state
+        cache.advance(S)
+        return mod.out_proj(mod.norm(out, gate=z).reshape(B, S, -1))
+
+
+class _PLEEmbRecorderProxy(nn.Module):
+    """Class-level `__call__` proxy around `ple_embedding` for zero-rerun MTP rollback."""
+
+    def __init__(self, inner: nn.Module, recorder: HybridRollbackRecorder) -> None:
+        super().__init__()
+        object.__setattr__(self, "_inner", inner)
+        object.__setattr__(self, "_recorder", recorder)
+
+    def __getattr__(self, name: str) -> Any:
+        if name in ("_inner", "_recorder"):
+            raise AttributeError(name)
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            return getattr(object.__getattribute__(self, "_inner"), name)
+
+    def __call__(self, ids: mx.array, cache: Any | None = None) -> mx.array:
+        rec = self._recorder
+        if rec.active and cache is not None:
+            mod = self._inner
+            n, eos = mod.ngram_size, mod.eos_token_id
+            if cache[3] is not None:
+                prev = cache[3] ^ eos
+            else:
+                prev = mx.full((ids.shape[0], n - 1), eos, ids.dtype)
+            history = mx.concatenate([prev, ids], axis=1)
+            rec._ple_ngram.append((cache, history, n - 1, eos))
+        return self._inner(ids, cache)
+
+
+def get_or_install_rollback_recorder(model: nn.Module) -> HybridRollbackRecorder:
+    """Install lightweight reversible hooks on DeltaNet + PLE layers (idempotent)."""
+    existing = getattr(model, "_qnow_rollback_recorder", None)
+    if existing is not None:
+        return existing
+
+    from mlx_lm.layers.recurrent import gated_delta_update, normalize_qk
+    from mlx_lm.models.qwen4_exp.layers import _keep_last
+
+    recorder = HybridRollbackRecorder()
+
+    for layer in model.model.layers:
+        lin = getattr(layer, "linear_attn", None)
+        if lin is not None and not isinstance(lin, _LinearAttnRecorderProxy):
+            layer.linear_attn = _LinearAttnRecorderProxy(
+                lin,
+                recorder,
+                gated_delta_update=gated_delta_update,
+                normalize_qk=normalize_qk,
+                keep_last=_keep_last,
+            )
+
+        ple = getattr(layer, "ple", None)
+        if ple is not None:
+            orig_short_conv = ple._short_conv
+
+            def _make_ple_conv_wrapper(mod: Any, orig_fn: Any):
+                def _wrapped_short_conv(x: mx.array, cache: Any | None) -> mx.array:
+                    if not recorder.active or cache is None:
+                        return orig_fn(x, cache)
+                    n = mod.short_conv_state_len
+                    state = (
+                        cache[2]
+                        if cache[2] is not None
+                        else mx.zeros((x.shape[0], n, x.shape[-1]), dtype=x.dtype)
+                    )
+                    full = mx.concatenate([state, x], axis=1)
+                    cache[2] = _keep_last(full, n=n, lengths=cache.lengths)
+                    recorder._ple_conv.append((cache, full, n))
+                    return nn.silu(mod.conv1d(full))
+
+                return _wrapped_short_conv
+
+            ple._short_conv = _make_ple_conv_wrapper(ple, orig_short_conv)
+
+            ple_emb = getattr(ple, "ple_embedding", None)
+            if ple_emb is not None and not isinstance(ple_emb, _PLEEmbRecorderProxy):
+                ple.ple_embedding = _PLEEmbRecorderProxy(ple_emb, recorder)
+
+    model._qnow_rollback_recorder = recorder
+    return recorder
+
+
 @dataclass
 class MTPStats:
     verify_steps: int = 0
@@ -303,6 +557,7 @@ def mtp_generate(
 
     target_cache = model.make_cache()
     mtp_cache = drafter.make_cache()
+    rollback_rec = get_or_install_rollback_recorder(model)
 
     # --- Prefill target model ---
     if slot_bank is not None:
@@ -363,10 +618,12 @@ def mtp_generate(
 
         # 2. Single batched target verification on [anchor_tok, d_1, ..., d_k]
         t_v0 = time.perf_counter()
-        arr_snap, kv_snap = _snapshot_hybrid_cache(target_cache)
+        _, kv_snap = _snapshot_hybrid_cache(target_cache)
         verify_seq = [anchor_tok] + draft_ids
         v_inp = mx.array([verify_seq], dtype=mx.int32)
+        rollback_rec.begin()
         v_logits, v_h = target_forward_with_hidden(model, v_inp, target_cache)
+        rollback_rec.end()
         target_preds = [int(t) for t in mx.argmax(v_logits[0], axis=-1).tolist()]
         mx.eval(v_h)
         stats.verify_seconds += time.perf_counter() - t_v0
@@ -385,23 +642,20 @@ def mtp_generate(
         stats.accepted_draft_tokens += n_draft_acc
         stats.total_accepted_tokens += n_total_acc
 
-        # 4. Sync hybrid caches if any draft token was rejected
+        # 4. Zero-rerun hybrid cache rollback if any draft token was rejected
         if n_draft_acc < k:
             t_r0 = time.perf_counter()
             stats.rollbacks += 1
-            _restore_hybrid_cache(target_cache, arr_snap, kv_snap)
-            # Re-advance ONLY the accepted prefix (100% expert cache hit => 0 SSD reads)
-            sync_inp = mx.array([verify_seq[:n_total_acc]], dtype=mx.int32)
-            _, sync_h = target_forward_with_hidden(model, sync_inp, target_cache)
-            anchor_h = sync_h[:, -1:, :]
-            mx.eval(anchor_h)
+            rollback_rec.rollback_to(target_cache, kv_snap, n_total_acc)
+            rollback_rec.clear()
+            anchor_h = v_h[:, n_draft_acc : n_draft_acc + 1, :]
             # Refresh MTP KV cache with exact target hidden states for accepted drafts
             _trim_kv_cache_to(mtp_cache, mtp_pre_off)
             if n_draft_acc > 0:
                 mtp_sync_ids = mx.array([verify_seq[1 : n_draft_acc + 1]], dtype=mx.int32)
                 _ml, _ = drafter(
                     mtp_sync_ids,
-                    sync_h[:, :n_draft_acc, :],
+                    v_h[:, :n_draft_acc, :],
                     mtp_cache,
                     embed_tokens=embed_tokens,
                     lm_head=lm_head,
@@ -410,7 +664,7 @@ def mtp_generate(
             stats.rollback_seconds += time.perf_counter() - t_r0
         else:
             # All k drafts accepted: refresh MTP KV with exact target hidden states
-            # (~0.02s/step, lifts draft acceptance from ~70% back to ~79.5%)
+            rollback_rec.clear()
             anchor_h = v_h[:, -1:, :]
             _trim_kv_cache_to(mtp_cache, mtp_pre_off)
             mtp_sync_ids = mx.array([verify_seq[1 : k + 1]], dtype=mx.int32)

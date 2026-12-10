@@ -95,8 +95,37 @@ class PosixPreadPool:
 # ---------------------------------------------------------------------------
 
 
+def _make_compiled_prefetch_fn():
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    @mx.compile
+    def _prefetch_logits(x_2d, fc1_w, fc1_b, ln_w, ln_b, fc2_w, fc2_b, alpha, w_tgt):
+        x16 = x_2d.astype(mx.float16)
+        h = x16 @ fc1_w.T + fc1_b
+        h = mx.fast.layer_norm(h, ln_w, ln_b, 1e-5)
+        h = nn.silu(h)
+        return (x16 @ w_tgt.T) * alpha + (h @ fc2_w.T + fc2_b)
+
+    return _prefetch_logits
+
+
+def _make_compiled_eviction_fn():
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    @mx.compile
+    def _eviction_probs(ema, fc1_w, fc1_b, ln_w, ln_b, fc2_w, fc2_b):
+        h = ema[None, :] @ fc1_w.T + fc1_b
+        h = mx.fast.layer_norm(h, ln_w, ln_b, 1e-5)
+        h = nn.silu(h)
+        return mx.sigmoid(h @ fc2_w.T + fc2_b)[0]
+
+    return _eviction_probs
+
+
 class PrefetchPredictorRuntime:
-    """Fast MLX inference wrapper for Phase 3 Goal #1 (`prefetch_d{d}.npz`)."""
+    """Fast compiled MLX inference wrapper for Phase 3 Goal #1 (`prefetch_d{d}.npz`)."""
 
     def __init__(
         self,
@@ -110,6 +139,7 @@ class PrefetchPredictorRuntime:
         self.depth = int(depth)
         self.num_layers = len(model.layers)
         self._layers: dict[int, tuple[Any, Any, Any, Any, Any, Any, Any, Any]] = {}
+        self._compiled_logits = _make_compiled_prefetch_fn()
 
         with np.load(weights_path) as npz:
             for src_l in range(self.num_layers - self.depth):
@@ -129,28 +159,63 @@ class PrefetchPredictorRuntime:
                 mx.eval(fc1_w, fc1_b, ln_w, ln_b, fc2_w, fc2_b, alpha, w_tgt)
                 self._layers[src_l] = (fc1_w, fc1_b, ln_w, ln_b, fc2_w, fc2_b, alpha, w_tgt)
 
-    def predict_top_m(self, src_l: int, x: Any, *, m: int = 10) -> list[int]:
-        """Predict deduplicated union of top-`m` experts for `src_l + depth`."""
+    def build_top_m_graph(
+        self,
+        src_l: int,
+        x: Any,
+        *,
+        m: int = 10,
+        min_prob: float = 0.0,
+    ) -> tuple[Any, Any | None] | None:
+        """Build lazy MLX graph for top-`m` predicted experts (ZERO `mx.eval()` sync).
+
+        Returns `(top_idx, top_probs_or_None)` so the caller can co-evaluate with
+        router `indices` in a single Metal sync.
+        """
         params = self._layers.get(src_l)
         if params is None:
-            return []
+            return None
         import mlx.core as mx
-        import mlx.nn as nn
 
         fc1_w, fc1_b, ln_w, ln_b, fc2_w, fc2_b, alpha, w_tgt = params
-        x_2d = x.reshape(-1, x.shape[-1]).astype(mx.float16)
-        h = x_2d @ fc1_w.T + fc1_b
-        h = mx.fast.layer_norm(h, ln_w, ln_b, 1e-5)
-        h = nn.silu(h)
-        logits = (x_2d @ w_tgt.T) * alpha + (h @ fc2_w.T + fc2_b)
+        x_2d = x.reshape(-1, x.shape[-1])
+        logits = self._compiled_logits(x_2d, fc1_w, fc1_b, ln_w, ln_b, fc2_w, fc2_b, alpha, w_tgt)
         top_idx = mx.argpartition(-logits, m - 1, axis=-1)[..., :m]
+        if min_prob > 0.0:
+            probs = mx.softmax(logits.astype(mx.float32), axis=-1)
+            top_probs = mx.take_along_axis(probs, top_idx, axis=-1)
+            return top_idx, top_probs
+        return top_idx, None
+
+    def predict_top_m(
+        self,
+        src_l: int,
+        x: Any,
+        *,
+        m: int = 10,
+        min_prob: float = 0.0,
+    ) -> list[int]:
+        """Predict deduplicated union of top-`m` experts for `src_l + depth`."""
+        res = self.build_top_m_graph(src_l, x, m=m, min_prob=min_prob)
+        if res is None:
+            return []
+        import mlx.core as mx
+
+        top_idx, top_probs = res
+        if top_probs is not None:
+            mx.eval(top_idx, top_probs)
+            flat_idx = top_idx.reshape(-1).tolist()
+            flat_p = top_probs.reshape(-1).tolist()
+            return list(
+                dict.fromkeys(int(e) for e, p in zip(flat_idx, flat_p) if float(p) >= min_prob)
+            )
         mx.eval(top_idx)
         flat = top_idx.reshape(-1).tolist()
         return list(dict.fromkeys(int(e) for e in flat))
 
 
 class EvictionPredictorRuntime:
-    """Fast MLX inference wrapper for Phase 3 Goal #2 (`eviction_head.npz`)."""
+    """Fast compiled MLX inference wrapper for Phase 3 Goal #2 (`eviction_head.npz`)."""
 
     def __init__(
         self,
@@ -165,6 +230,7 @@ class EvictionPredictorRuntime:
         self.ema_beta = float(ema_beta)
         self._ema: list[Any | None] = [None] * self.num_layers
         self._layers: dict[int, tuple[Any, Any, Any, Any, Any, Any]] = {}
+        self._compiled_probs = _make_compiled_eviction_fn()
 
         with np.load(weights_path) as npz:
             for l in range(self.num_layers):
@@ -195,18 +261,14 @@ class EvictionPredictorRuntime:
         )
 
     def predict_scores(self, layer_idx: int) -> np.ndarray | None:
-        """Evaluate `EvictionReuseMLP(EMA(h_L))` ONLY when eviction actually occurs."""
+        """Evaluate compiled `EvictionReuseMLP(EMA(h_L))` ONLY when eviction actually occurs."""
         ema = self._ema[layer_idx]
         if ema is None or layer_idx not in self._layers:
             return None
         import mlx.core as mx
-        import mlx.nn as nn
 
         fc1_w, fc1_b, ln_w, ln_b, fc2_w, fc2_b = self._layers[layer_idx]
-        h = ema[None, :] @ fc1_w.T + fc1_b
-        h = mx.fast.layer_norm(h, ln_w, ln_b, 1e-5)
-        h = nn.silu(h)
-        probs = mx.sigmoid(h @ fc2_w.T + fc2_b)[0]
+        probs = self._compiled_probs(ema, fc1_w, fc1_b, ln_w, ln_b, fc2_w, fc2_b)
         mx.eval(probs, ema)
         return np.asarray(probs, dtype=np.float32)
 
@@ -263,6 +325,8 @@ class AsyncExpertPrefetcher:
         predictor: PrefetchPredictorRuntime,
         *,
         prefetch_m: int = 10,
+        min_prob: float = 0.0,
+        mtp_min_prob: float = 0.02,
         pipeline_mode: str = "async",
         io_threads: int = 4,
         max_batch_tokens: int = 8,
@@ -273,6 +337,8 @@ class AsyncExpertPrefetcher:
         self.predictor = predictor
         self.depth = predictor.depth
         self.prefetch_m = int(prefetch_m)
+        self.min_prob = float(min_prob)
+        self.mtp_min_prob = float(mtp_min_prob)
         self.pipeline_mode = pipeline_mode
         self.max_batch_tokens = int(max_batch_tokens)
 
@@ -287,19 +353,28 @@ class AsyncExpertPrefetcher:
         self._recently_prefetched: dict[str, set[int]] = {}
         self.stats = PrefetchStats()
 
-    def trigger_from_layer(self, src_l: int, x: Any) -> None:
-        """Predict experts for `src_l + depth` and schedule deduplicated `pread()`s."""
+    def build_prediction_for_layer(
+        self, src_l: int, x: Any, *, batch_tokens: int = 1
+    ) -> tuple[str, Any, Any | None, float] | None:
+        """Build lazy prediction graph for `src_l + depth` to co-evaluate with router `indices`."""
         tgt_l = src_l + self.depth
         if tgt_l >= self.predictor.num_layers:
-            return
+            return None
         tgt_key = str(tgt_l)
         if tgt_key not in self.slot_bank.capacities:
-            return
+            return None
+        thresh = self.mtp_min_prob if batch_tokens > 1 else self.min_prob
+        res = self.predictor.build_top_m_graph(src_l, x, m=self.prefetch_m, min_prob=thresh)
+        if res is None:
+            return None
+        return tgt_key, res[0], res[1], thresh
 
-        t0 = time.perf_counter()
-        pred_eids = self.predictor.predict_top_m(src_l, x, m=self.prefetch_m)
-        self.stats.predict_seconds += time.perf_counter() - t0
-
+    def submit_predicted(
+        self,
+        tgt_key: str,
+        pred_eids: list[int],
+    ) -> None:
+        """Schedule deduplicated `pread()`s for already-evaluated `pred_eids`."""
         inflight_l = self._inflight.setdefault(tgt_key, {})
         to_fetch = [
             eid
@@ -322,21 +397,36 @@ class AsyncExpertPrefetcher:
         if self.pipeline_mode == "serialized":
             self.consume_for_layer(tgt_key)
 
+    def trigger_from_layer(self, src_l: int, x: Any) -> None:
+        """Predict experts for `src_l + depth` and schedule deduplicated `pread()`s."""
+        tgt_l = src_l + self.depth
+        if tgt_l >= self.predictor.num_layers:
+            return
+        tgt_key = str(tgt_l)
+        if tgt_key not in self.slot_bank.capacities:
+            return
+
+        batch_tokens = int(x.shape[0] * x.shape[1]) if x.ndim >= 2 else 1
+        thresh = self.mtp_min_prob if batch_tokens > 1 else self.min_prob
+        t0 = time.perf_counter()
+        pred_eids = self.predictor.predict_top_m(src_l, x, m=self.prefetch_m, min_prob=thresh)
+        self.stats.predict_seconds += time.perf_counter() - t0
+        self.submit_predicted(tgt_key, pred_eids)
+
     def consume_for_layer(self, layer_key: str) -> None:
-        """Await any in-flight prefetches for `layer_key` and materialize on main thread."""
+        """Await any in-flight prefetches for `layer_key` and batch-scatter in 1 transfer."""
         inflight_l = self._inflight.pop(layer_key, None)
         if not inflight_l:
             return
         t0 = time.perf_counter()
-        layout = self.slot_bank.store.layout
-        pinned = set(inflight_l.keys())
-        inserted_set = self._recently_prefetched.setdefault(layer_key, set())
-        for eid, fut in inflight_l.items():
-            raw_blob = fut.result()
-            ew = ExpertWeights.from_blob(raw_blob, layout)
-            if self.slot_bank.insert_prefetched(layer_key, eid, ew, pinned=pinned):
-                self.stats.inserted += 1
-                inserted_set.add(eid)
+        eids = list(inflight_l.keys())
+        blobs = [inflight_l[eid].result() for eid in eids]
+        inserted_eids = self.slot_bank.insert_prefetched_batch(
+            layer_key, eids, blobs, pinned=set(eids)
+        )
+        if inserted_eids:
+            self.stats.inserted += len(inserted_eids)
+            self._recently_prefetched.setdefault(layer_key, set()).update(inserted_eids)
         self.stats.wait_seconds += time.perf_counter() - t0
 
     def record_actual_usage(self, layer_key: str, actual_eids: list[int]) -> None:

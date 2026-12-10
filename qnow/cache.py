@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 import fcntl
 import json
 import math
+import mmap
 import os
 from pathlib import Path
 import sys
@@ -79,6 +80,23 @@ class ExpertWeights:
             down_s=arrays["down_proj.scales"],
             down_b=arrays["down_proj.biases"],
         )
+
+
+def _staging_to_stacked_tensors(
+    staging_u8: np.ndarray,
+    m: int,
+    layout: list[dict[str, Any]],
+) -> dict[str, mx.array]:
+    """Single-transfer load from pre-allocated `(M, expert_bytes)` staging buffer -> 9 views."""
+    raw = mx.array(staging_u8[:m], dtype=mx.uint8)
+    stacked: dict[str, mx.array] = {}
+    for item in layout:
+        off = item["offset"]
+        nbytes = item["nbytes"]
+        dtype = _DTYPE_MAP[item["dtype"]]
+        shape = (m,) + tuple(item["shape"])
+        stacked[item["name"]] = raw[:, off : off + nbytes].view(dtype).reshape(shape)
+    return stacked
 
 
 def _blobs_to_stacked_tensors(
@@ -216,18 +234,20 @@ class LRUPolicy(EvictionPolicy):
 
 
 class LRFUPolicy(EvictionPolicy):
-    """Least Recently / Frequently Used (CRF) eviction policy.
+    """Least Recently / Frequently Used (CRF) eviction policy (vectorized NumPy).
 
     Score update on access at logical clock `t`:
         C_e(t) = C_e(t_last) * (0.5 ** (decay_lambda * (t - t_last))) + 1.0
     Smaller `decay_lambda` behaves more like LFU; larger behaves more like LRU.
     """
 
-    def __init__(self, decay_lambda: float = 0.01) -> None:
+    def __init__(self, decay_lambda: float = 0.01, *, num_experts: int = 256) -> None:
         self.decay_lambda = float(decay_lambda)
+        self._num_experts = int(num_experts)
         self._clock: int = 0
-        # expert_id -> (crf_score, last_access_clock)
-        self._entries: dict[int, tuple[float, int]] = {}
+        self._resident = np.zeros(self._num_experts, dtype=np.bool_)
+        self._scores = np.zeros(self._num_experts, dtype=np.float64)
+        self._last_t = np.zeros(self._num_experts, dtype=np.int64)
 
     def _decayed(self, score: float, last_t: int) -> float:
         dt = self._clock - last_t
@@ -237,32 +257,37 @@ class LRFUPolicy(EvictionPolicy):
 
     def on_access(self, expert_id: int) -> None:
         self._clock += 1
-        prev = self._entries.get(expert_id)
-        if prev is None:
-            self._entries[expert_id] = (1.0, self._clock)
+        if not self._resident[expert_id]:
+            self._resident[expert_id] = True
+            self._scores[expert_id] = 1.0
+            self._last_t[expert_id] = self._clock
         else:
-            self._entries[expert_id] = (self._decayed(prev[0], prev[1]) + 1.0, self._clock)
+            self._scores[expert_id] = self._decayed(
+                float(self._scores[expert_id]), int(self._last_t[expert_id])
+            ) + 1.0
+            self._last_t[expert_id] = self._clock
 
     def select_victim(self, pinned: set[int]) -> int:
-        victim: int | None = None
-        min_score = float("inf")
-        for eid, (score, last_t) in self._entries.items():
-            if eid in pinned:
-                continue
-            cur = self._decayed(score, last_t)
-            if cur < min_score:
-                min_score = cur
-                victim = eid
-        if victim is None:
+        mask = self._resident.copy()
+        for eid in pinned:
+            if 0 <= eid < self._num_experts:
+                mask[eid] = False
+        if not mask.any():
             raise RuntimeError("All cached slots are pinned; cannot select an eviction victim.")
-        return victim
+        dt = self._clock - self._last_t
+        crf = np.where(mask, self._scores * np.exp2(-self.decay_lambda * dt), np.inf)
+        return int(np.argmin(crf))
 
     def remove(self, expert_id: int) -> None:
-        self._entries.pop(expert_id, None)
+        self._resident[expert_id] = False
+        self._scores[expert_id] = 0.0
+        self._last_t[expert_id] = 0
 
     def clear(self) -> None:
         self._clock = 0
-        self._entries.clear()
+        self._resident.fill(False)
+        self._scores.fill(0.0)
+        self._last_t.fill(0)
 
 
 class S3FIFOPolicy(EvictionPolicy):
@@ -358,19 +383,28 @@ class S3FIFOPolicy(EvictionPolicy):
 
 
 class LearnedEvictionPolicy(EvictionPolicy):
-    """Phase 3 Goal #2 hybrid eviction policy: EMA(h_L) reuse head + LRFU CRF."""
+    """Phase 3 Goal #2 hybrid eviction policy: EMA(h_L) reuse head + LRFU CRF (vectorized)."""
 
-    def __init__(self, *, w_ctx: float = 0.6, decay_lambda: float = 0.01) -> None:
+    def __init__(
+        self,
+        *,
+        w_ctx: float = 0.6,
+        decay_lambda: float = 0.01,
+        num_experts: int = 256,
+    ) -> None:
         self.w_ctx = float(w_ctx)
         self.w_crf = 1.0 - self.w_ctx
         self.decay_lambda = float(decay_lambda)
+        self._num_experts = int(num_experts)
         self._clock: int = 0
-        self._entries: dict[int, tuple[float, int]] = {}
+        self._resident = np.zeros(self._num_experts, dtype=np.bool_)
+        self._scores = np.zeros(self._num_experts, dtype=np.float64)
+        self._last_t = np.zeros(self._num_experts, dtype=np.int64)
         self._p_ctx: np.ndarray | None = None
 
     def set_context_scores(self, p_ctx: np.ndarray) -> None:
         """Update predicted reuse probabilities `(256,)` for the current token/step."""
-        self._p_ctx = p_ctx
+        self._p_ctx = np.asarray(p_ctx, dtype=np.float64)
 
     def _decayed(self, score: float, last_t: int) -> float:
         dt = self._clock - last_t
@@ -380,40 +414,42 @@ class LearnedEvictionPolicy(EvictionPolicy):
 
     def on_access(self, expert_id: int) -> None:
         self._clock += 1
-        prev = self._entries.get(expert_id)
-        if prev is None:
-            self._entries[expert_id] = (1.0, self._clock)
+        if not self._resident[expert_id]:
+            self._resident[expert_id] = True
+            self._scores[expert_id] = 1.0
+            self._last_t[expert_id] = self._clock
         else:
-            self._entries[expert_id] = (self._decayed(prev[0], prev[1]) + 1.0, self._clock)
+            self._scores[expert_id] = self._decayed(
+                float(self._scores[expert_id]), int(self._last_t[expert_id])
+            ) + 1.0
+            self._last_t[expert_id] = self._clock
 
     def select_victim(self, pinned: set[int]) -> int:
-        victim: int | None = None
-        min_keep = float("inf")
-        p_ctx = self._p_ctx
-        w_ctx = self.w_ctx
-        w_crf = self.w_crf
-        for eid, (score, last_t) in self._entries.items():
-            if eid in pinned:
-                continue
-            crf = self._decayed(score, last_t)
-            if p_ctx is not None:
-                crf_norm = crf / (1.0 + crf)
-                keep = w_crf * crf_norm + w_ctx * float(p_ctx[eid])
-            else:
-                keep = crf
-            if keep < min_keep:
-                min_keep = keep
-                victim = eid
-        if victim is None:
+        mask = self._resident.copy()
+        for eid in pinned:
+            if 0 <= eid < self._num_experts:
+                mask[eid] = False
+        if not mask.any():
             raise RuntimeError("All cached slots are pinned; cannot select an eviction victim.")
-        return victim
+        dt = self._clock - self._last_t
+        crf = self._scores * np.exp2(-self.decay_lambda * dt)
+        if self._p_ctx is not None:
+            keep = self.w_crf * (crf / (1.0 + crf)) + self.w_ctx * self._p_ctx
+        else:
+            keep = crf
+        keep = np.where(mask, keep, np.inf)
+        return int(np.argmin(keep))
 
     def remove(self, expert_id: int) -> None:
-        self._entries.pop(expert_id, None)
+        self._resident[expert_id] = False
+        self._scores[expert_id] = 0.0
+        self._last_t[expert_id] = 0
 
     def clear(self) -> None:
         self._clock = 0
-        self._entries.clear()
+        self._resident.fill(False)
+        self._scores.fill(0.0)
+        self._last_t.fill(0)
         self._p_ctx = None
 
 
@@ -443,8 +479,24 @@ def make_policy(
 # ---------------------------------------------------------------------------
 
 
+def _load_libc_pread() -> Any:
+    import ctypes.util
+
+    libc_name = ctypes.util.find_library("c") or "libc.dylib"
+    libc = ctypes.CDLL(libc_name)
+    pread_fn = libc.pread
+    pread_fn.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64]
+    pread_fn.restype = ctypes.c_ssize_t
+    return pread_fn
+
+
 class ExpertStore:
-    """Read-only `os.pread()` reader over the repacked per-layer `.bin` files."""
+    """Read-only `libc.pread()` reader over the repacked per-layer `.bin` files.
+
+    Uses a pre-allocated contiguous NumPy staging buffer so `pread_into_staging()`
+    performs zero per-step `bytes` / `bytearray` allocations and releases the GIL
+    across worker threads.
+    """
 
     def __init__(
         self,
@@ -452,6 +504,7 @@ class ExpertStore:
         *,
         io_threads: int = 4,
         no_os_cache: bool = True,
+        staging_slots: int = 16,
     ) -> None:
         self.experts_dir = Path(experts_dir)
         self.no_os_cache = no_os_cache
@@ -481,6 +534,15 @@ class ExpertStore:
                     pass
             self._fds[layer_key] = fd
 
+        self._pread = _load_libc_pread()
+        self._staging_slots = max(8, int(staging_slots))
+        # 4 KB page-aligned anonymous mmap staging buffer (optimal for macOS F_NOCACHE DMA)
+        self._staging_mm = mmap.mmap(-1, self._staging_slots * self.expert_bytes)
+        self._staging = np.frombuffer(self._staging_mm, dtype=np.uint8).reshape(
+            self._staging_slots, self.expert_bytes
+        )
+        self._staging_base_ptr = int(self._staging.ctypes.data)
+
         self._io_threads = max(1, int(io_threads))
         self._pool: ThreadPoolExecutor | None = (
             ThreadPoolExecutor(max_workers=self._io_threads) if self._io_threads > 1 else None
@@ -489,6 +551,46 @@ class ExpertStore:
     @property
     def layer_keys(self) -> list[str]:
         return list(self._fds.keys())
+
+    def _pread_into_ptr(self, fd: int, dst_ptr: int, offset: int) -> None:
+        n = self._pread(fd, dst_ptr, self.expert_bytes, offset)
+        if n != self.expert_bytes:
+            err = ctypes.get_errno()
+            raise OSError(
+                err,
+                f"libc.pread short read at offset={offset}: {n} != {self.expert_bytes} (errno={err})",
+            )
+
+    def pread_into_staging(self, layer_key: str, expert_ids: list[int]) -> np.ndarray:
+        """Read `expert_ids` directly into a contiguous `(M, expert_bytes)` uint8 buffer.
+
+        Reuses the pre-allocated staging buffer for `M <= staging_slots` (100% of
+        decode and MTP verify steps) with zero heap allocations or byte copies.
+        """
+        m = len(expert_ids)
+        if m == 0:
+            return self._staging[:0]
+
+        if m <= self._staging_slots:
+            buf = self._staging
+            base_ptr = self._staging_base_ptr
+        else:
+            buf = np.empty((m, self.expert_bytes), dtype=np.uint8)
+            base_ptr = int(buf.ctypes.data)
+
+        fd = self._fds[layer_key]
+        ebytes = self.expert_bytes
+        if m == 1 or self._pool is None:
+            for i, eid in enumerate(expert_ids):
+                self._pread_into_ptr(fd, base_ptr + i * ebytes, eid * ebytes)
+        else:
+            futs = [
+                self._pool.submit(self._pread_into_ptr, fd, base_ptr + i * ebytes, eid * ebytes)
+                for i, eid in enumerate(expert_ids)
+            ]
+            for fut in futs:
+                fut.result()
+        return buf
 
     def pread_raw(self, layer_key: str, expert_id: int) -> bytes:
         fd = self._fds[layer_key]
@@ -518,6 +620,14 @@ class ExpertStore:
             except OSError:
                 pass
         self._fds.clear()
+        if getattr(self, "_staging", None) is not None:
+            self._staging = None  # release buffer export before closing mmap
+        if getattr(self, "_staging_mm", None) is not None:
+            try:
+                self._staging_mm.close()
+            except Exception:
+                pass
+            self._staging_mm = None
 
     def __del__(self) -> None:
         self.close()
@@ -734,6 +844,30 @@ class ExpertSlotBank:
         bank.scatter_single(slot_idx, weights)
         return True
 
+    def insert_prefetched_batch(
+        self,
+        layer_key: str,
+        expert_ids: list[int],
+        blobs: list[bytes],
+        *,
+        pinned: set[int] | None = None,
+    ) -> list[int]:
+        """Insert a batch of prefetched experts in a single MLX transfer + 1 batched scatter."""
+        bank = self._banks[layer_key]
+        pin_set = pinned or set(expert_ids)
+        new_eids: list[int] = []
+        new_blobs: list[bytes] = []
+        for eid, blob in zip(expert_ids, blobs, strict=True):
+            if eid not in bank.eid_to_slot:
+                new_eids.append(eid)
+                new_blobs.append(blob)
+        if not new_eids:
+            return []
+        slot_indices = [self._alloc_slot_for(layer_key, eid, pin_set) for eid in new_eids]
+        stacked = _blobs_to_stacked_tensors(new_blobs, self.store.layout, self.store.expert_bytes)
+        bank.scatter_batch(slot_indices, stacked)
+        return new_eids
+
     @property
     def total_capacity_slots(self) -> int:
         return sum(self.capacities.values())
@@ -790,18 +924,14 @@ class ExpertSlotBank:
             if misses:
                 pinned = set(unique_expert_ids)
                 t0 = time.perf_counter()
-                raw_blobs = self.store.pread_batch(layer_key, misses)
+                staging = self.store.pread_into_staging(layer_key, misses)
                 dt = time.perf_counter() - t0
                 self.stats.pread_calls += len(misses)
                 self.stats.bytes_read += len(misses) * self.store.expert_bytes
                 self.stats.pread_seconds += dt
 
                 slot_indices = [self._alloc_slot_for(layer_key, eid, pinned) for eid in misses]
-                stacked = _blobs_to_stacked_tensors(
-                    [raw_blobs[eid] for eid in misses],
-                    self.store.layout,
-                    self.store.expert_bytes,
-                )
+                stacked = _staging_to_stacked_tensors(staging, len(misses), self.store.layout)
                 bank.scatter_batch(slot_indices, stacked)
             yield bank, {eid: bank.eid_to_slot[eid] for eid in unique_expert_ids}
             return
@@ -814,18 +944,14 @@ class ExpertSlotBank:
             chunk = misses[start : start + cap]
             pinned = set(chunk)
             t0 = time.perf_counter()
-            raw_blobs = self.store.pread_batch(layer_key, chunk)
+            staging = self.store.pread_into_staging(layer_key, chunk)
             dt = time.perf_counter() - t0
             self.stats.pread_calls += len(chunk)
             self.stats.bytes_read += len(chunk) * self.store.expert_bytes
             self.stats.pread_seconds += dt
 
             slot_indices = [self._alloc_slot_for(layer_key, eid, pinned) for eid in chunk]
-            stacked = _blobs_to_stacked_tensors(
-                [raw_blobs[eid] for eid in chunk],
-                self.store.layout,
-                self.store.expert_bytes,
-            )
+            stacked = _staging_to_stacked_tensors(staging, len(chunk), self.store.layout)
             bank.scatter_batch(slot_indices, stacked)
             yield bank, {eid: bank.eid_to_slot[eid] for eid in chunk}
 

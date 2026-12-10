@@ -150,6 +150,29 @@
 
 ---
 
+## Phase 6: Runtime & Pipeline Optimization
+
+**Goal:** Eliminate the Python/MLX synchronization, staging-copy, MTP-rollback, and predictor-latency overhead identified in Phase 4 profiling (`~57%` of wall-clock decode time at `8G`), pushing Python + MLX Qnow from `8.7–11.6 tok/s` toward the `~18–28 tok/s` MLX ceiling while maintaining **100% bit-exact greedy parity** and `~0 MiB` steady-state swap.
+
+**Tasks:**
+- [x] 1. **Per-layer CPU↔GPU pipelining (`mx.async_eval`):**
+   * Pipeline `PagedSwitchGLU` outputs with `mx.async_eval()` so Metal GPU execution of layer $L$ MoE overlaps with Python cache bookkeeping and prefetch dispatch.
+- [x] 2. **Zero-copy staging & fused `LayerSlotBank` scatter:**
+   * Read `pread()` expert batches directly into a pre-allocated, page-aligned staging buffer (`np.ndarray` / `memoryview`, zero per-step `bytearray` allocations).
+   * Batch prefetch materialization (`insert_prefetched_batch`) into a single MLX transfer + 1 batched scatter per layer instead of $M$ per-expert scatters.
+- [x] 3. **Zero-rerun MTP hybrid-cache rollback (`qnow/mtp.py`, `qnow/server.py`):**
+   * Record lightweight per-step DeltaNet recurrence inputs (`conv_input`, `q, k, v, a, b`) and PLE conv/n-gram buffers during batched MTP verification (`~5 MiB` transient).
+   * On draft rejection, trim KV caches in $O(1)$, slice `conv_state` / PLE states in $O(1)$, and replay only the 30 tiny `gated_delta_update` recurrences on `[:n_total_acc]` — eliminating the full 40-layer `target_forward_with_hidden()` rollback re-run (`1.07s → 0.16s`, **6.7× faster**) while reusing `v_h[:, n_draft_acc : n_draft_acc + 1, :]` directly.
+- [x] 4. **Compiled, confidence-thresholded MTP async prefetch (`qnow/prefetcher.py`):**
+   * Compile `PrefetchPredictorRuntime` and `EvictionPredictorRuntime` MLPs with `@mx.compile` and co-evaluate predictions with router `indices` in 1 GPU sync (`predict_seconds: 7.34s → 0.0s`).
+   * Add probability/logit confidence thresholding (`mtp_min_prob=0.02`) so MTP prefetch jumps from `54.2% → 86.0%` precision instead of saturating the NVMe queue with wasted speculative fetches.
+- [x] 5. **Vectorized eviction victim selection (`qnow/cache.py`):**
+   * Replace O(cap) pure-Python `for`-loop scans in `LRFUPolicy` and `LearnedEvictionPolicy` with flat vectorized NumPy `argmin` arrays (`float64[256]`).
+
+**Exit Gate:** Bit-exact greedy parity (`100%` match across all configs), flat steady-state swap, and measurable wall-clock speedup on `6G` and `8G` M1 Pro benchmarks (both 128-token ablation and sustained `--think` generation).
+
+---
+
 ## Proposed Repository Layout
 
 ```text
