@@ -59,10 +59,12 @@ Generated and verified via [`scripts/phase0/inspect_model.py`](scripts/phase0/in
 | Tier | Target Cap | Backbone | KV + State (Context) | Runtime + Staging | Expert Slot Bank (Exact) | Slots (Per Layer) | % of Routed Experts |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **Tight** | **4.0 GiB** | 2.82 GiB (no MTP) | 0.14 GiB (4K) | 0.21 GiB (220 MiB) | **0.78 GiB** (797.5 MiB) | **440** (11 / 40L) | 4.3% (of 10,240) |
-| **Balanced** | **6.0 GiB** | 2.87 GiB (+MTP) | 0.24 GiB (8K) | 0.25 GiB (260 MiB) | **2.61 GiB** (2,675.2 MiB) | **1,476** (36 / 41L) | 14.1% (of 10,496) |
-| **Performance** | **8.0 GiB** | 2.87 GiB (+MTP) | 0.33 GiB (12K) | 0.27 GiB (280 MiB) | **4.50 GiB** (4,607.4 MiB) | **2,542** (62 / 41L) | 24.2% (of 10,496) |
-| **High-Cache** | **10.0 GiB** | 2.87 GiB (+MTP) | 0.41 GiB (16K) | 0.29 GiB (300 MiB) | **6.39 GiB** (6,539.5 MiB) | **3,608** (88 / 41L) | 34.4% (of 10,496) |
-| **Dedicated** | **12.0 GiB** | 2.87 GiB (+MTP) | 0.41 GiB (16K) | 0.29 GiB (300 MiB) | **8.42 GiB** (8,620.2 MiB) | **4,756** (116 / 41L) | 45.3% (of 10,496) |
+| **Balanced (Recommended: Multitasking)** | **6.0 GiB** | 2.87 GiB (+MTP) | 0.24 GiB (8K) | 0.25 GiB (260 MiB) | **2.61 GiB** (2,675.2 MiB) | **1,476** (36 / 41L) | 14.1% (of 10,496) |
+| **Performance (Recommended: Max Speed on 16 GB)** | **8.0 GiB** | 2.87 GiB (+MTP) | 0.33 GiB (12K) | 0.27 GiB (280 MiB) | **4.50 GiB** (4,607.4 MiB) | **2,542** (62 / 41L) | 24.2% (of 10,496) |
+| **High-Cache** *(24 GB+ Macs)* | **10.0 GiB** | 2.87 GiB (+MTP) | 0.41 GiB (16K) | 0.29 GiB (300 MiB) | **6.39 GiB** (6,539.5 MiB) | **3,608** (88 / 41L) | 34.4% (of 10,496) |
+| **Dedicated** *(24 GB+ Macs)* | **12.0 GiB** | 2.87 GiB (+MTP) | 0.41 GiB (16K) | 0.29 GiB (300 MiB) | **8.42 GiB** (8,620.2 MiB) | **4,756** (116 / 41L) | 45.3% (of 10,496) |
+
+> **Verified 16 GB M1 Pro Sweet Spots:** Keep `--ram-budget` at **`6G`** (`6.91 tok/s`, ideal alongside IDE/browser) or **`8G`** (`8.70 tok/s`, `0 MiB` swap — peak 16 GB speed). On a 16 GB Mac, `10G+` leaves `<0.5 GiB` after macOS kernel wired memory (`~2.3 GiB`) + active desktop/Python RSS (`~3.2 GiB`), triggering VM compressor thrashing (`<1.5 tok/s`) even if `iogpu.wired_limit_mb` is raised.
 
 ---
 

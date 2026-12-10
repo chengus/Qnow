@@ -1,6 +1,6 @@
 # Qnow — Phased Project Plan
 
-**Objective:** Run `unsloth/Qwen4-35B-A3B-MLX-4bit` smoothly on a **16 GB Mac M1 Pro** within a **dynamic, user-configurable 4–12 GiB resident RAM budget** (e.g., 4–6 GiB for multitasking alongside IDE/browser, up to 10–12 GiB in dedicated mode; see `RAM_BUDGET.md`), streaming inactive MoE experts and PLE n-gram rows read-only from the NVMe SSD, and using lightweight learned predictors to maximize **cache hit rate** and **prefetch accuracy**.
+**Objective:** Run `unsloth/Qwen4-35B-A3B-MLX-4bit` smoothly on a **16 GB Mac M1 Pro** within a **user-configurable 6–8 GiB resident RAM sweet spot** (`6 GiB` for multitasking alongside IDE/browser, `8 GiB` for peak `8.70 tok/s` / `0 MiB` swap; see `RAM_BUDGET.md`), streaming inactive MoE experts and PLE n-gram rows read-only from the NVMe SSD, and using lightweight learned predictors + Live MTP to maximize throughput and cache hit rate.
 
 **Target Ecosystem:** Drop-in MoE replacement for **`mlx-lm`** (with an OpenAI-compatible `/v1` server that plugs directly into **Unsloth Desktop**, Open WebUI, or coding agents).
 
@@ -139,12 +139,12 @@
 **Goal:** Expose Qnow as a clean daily-driver local server that plugs directly into mature desktop apps and coding agents.
 
 **Tasks:**
-- [ ] 1. **OpenAI-compatible server (`qnow/server.py`):**
+- [x] 1. **OpenAI-compatible server (`qnow/server.py`):**
    * Wire the custom loader, cache manager, predictors, and MTP loop into `mlx_lm.server` exposing `/v1/chat/completions` (including streaming SSE and `<think>` handling).
 - [ ] 2. **Client verification:**
    * Verify seamless connection from **Unsloth Desktop**, Open WebUI, and CLI coding agents.
-- [ ] 3. **Packaging & docs:**
-   * Add a one-command CLI (`qnow serve --ram-budget 6G`, supporting `3G`–`12G` plus optional dynamic shrinking under macOS memory pressure) and document final M1 Pro benchmark curves across the 3–12 GB range in `README.md`.
+- [x] 3. **Packaging & docs:**
+   * Add a one-command CLI `qnow serve --ram-budget 6G`, supporting 6 or 8G ` plus optional dynamic shrinking under macOS memory pressure) and document final M1 Pro benchmark curves across the 3–12 GB range in `README.md`.
 
 **Exit Gate:** Usable daily-driver local `/v1` server running Qwen4-35B-A3B cleanly across a configurable 3–12 GB RAM budget on a 16 GB M1 Pro with documented benchmarks.
 

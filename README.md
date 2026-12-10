@@ -1,23 +1,85 @@
-### Qnow — Learned Expert Prefetching, Caching & MTP for SSD-Backed MoE Inference on Apple Silicon
+# Qnow — Learned Expert Caching, Prefetching & Live MTP for SSD-Backed MoE Inference on Apple Silicon
 
-**Goal**  
-Run a large sparse Mixture-of-Experts LLM (**`unsloth/Qwen4-35B-A3B-MLX-4bit`**, ~35B total / ~3B active parameters) smoothly on a **16 GB Mac M1 Pro** within a **dynamic, configurable 3–12 GB resident RAM budget** (3–6 GB for multitasking alongside IDE/browser, up to 10–12 GB in dedicated mode), streaming inactive experts read-only from the NVMe SSD.
+Run **`unsloth/Qwen4-35B-A3B-MLX-4bit`** (~35B total / ~3B active parameters, 33 GiB checkpoint) smoothly on a **16 GB Mac M1 Pro** at up to **`8.70 tok/s`** with **`0 MiB` swap** inside a configurable **6–8 GiB resident RAM budget**, streaming inactive MoE experts and PLE n-gram rows read-only from NVMe SSD.
 
-**Core Ideas**  
-Instead of relying solely on OS `mmap` or basic LRU caching, Qnow combines three levers inside a drop-in **`mlx-lm`** MoE backend (with an OpenAI-compatible `/v1` server for **Unsloth Desktop**, Open WebUI, or coding agents):
-1. **Short-Horizon Vertical Prefetch Predictor:** Uses layer $L$'s hidden state to predict layer $L+d$'s top-$k$ experts ahead of time, overlapping async SSD reads with GPU compute (beating zero-shot next-layer router reuse, especially for $d \ge 2$).
-2. **Learned Cache Eviction & Per-Layer Budgeting:** Approximates Belady's OPT by predicting near-future expert reuse from recent routing/hidden-state context, and allocates the expert slot bank non-uniformly across layers based on each layer's expert entropy.
-3. **MTP Speculative Decoding (`model-mtp.safetensors`):** Keeps MTP's lightweight ~80 MB backbone resident (paging its routed experts through the shared slot bank) to draft $k$ candidate tokens and verify $k+1$ tokens in a single batched pass—amortizing SSD reads across shared experts and providing short-horizon horizontal lookahead.
+---
 
-**Target Hardware & Constraints**
-* **Machine:** 16 GB Unified Memory Mac M1 Pro (Metal / MLX).
-* **Memory Budget:** Dynamic **3–12 GB** resident RAM (always-on backbone, KV cache, and fixed-size expert slot bank); remaining quantized routed experts (~18.1 GiB total, `1.8125 MiB` per expert at 4/4/5-bit) streamed read-only from NVMe SSD with zero swap growth.
-* **Key Bottleneck:** NVMe read bandwidth (~3–5 GB/s) and unified memory fabric contention between SSD DMA and Metal GPU compute.
+## Measured M1 Pro Benchmarks (16 GB Unified Memory, `F_NOCACHE=1`, Greedy Parity Verified)
 
-**Planned Workflow** (see [PLAN.md](PLAN.md) & [SSD.md](SSD.md))
-1. **Phase 0 — Model Audit:** Zero-RAM metadata inspection of `config.json` and safetensors shards (including `model-mtp.safetensors` and PLE/Engram) to lock down the 3–12 GB RAM tiers.
-2. **Phase 1 — Baseline SSD-Streaming Runtime:** One-time page-aligned expert repacking + batch-ready (`T >= 1`) `mlx-lm` MoE replacement with fixed-size slot bank (`LRU` / `LRFU`) and zero swap.
-3. **Phase 2 — Traces & MTP-Aware Offline Simulator:** Log compact routing traces and benchmark `LRU`, `LRFU`, `S3-FIFO`, **Belady's OPT**, per-layer entropy budgeting, zero-shot prefetching, and simulated MTP draft lengths ($k = 0, 2, 3, 4$) across 1.5–10 GB expert cache budgets.
-4. **Phase 3 — Predictor Training:** Train tiny per-layer MLX predictors (~15–25 MB total) for vertical prefetching and (where simulator headroom justifies it) horizontal reuse/eviction.
-5. **Phase 4 — Live MTP & Async Prefetch Integration:** Wire live MTP drafting + async `pread()` prefetching into `mlx-lm`, A/B test overlapped vs. serialized SSD+Metal execution, and run full ablations.
-6. **Phase 5 — OpenAI-Compatible Serving:** Expose `/v1/chat/completions` (`qnow serve --ram-budget 6G`) for Unsloth Desktop and local agents.
+Full ablation details in [results/phase4_results.md](results/phase4_results.md) and RAM breakdown in [RAM_BUDGET.md](RAM_BUDGET.md).
+
+### Recommended 16 GB RAM Sweet Spots (`6G` vs `8G`)
+
+| Mode | RAM Budget | MLX Active | Best Config | Decode Speed | vs. Phase 1 LRU | MTP Acceptance | Swap Delta |
+| :--- | ---: | ---: | :--- | ---: | ---: | ---: | ---: |
+| **Balanced (Multitasking)** | **`6G`** | `5.49 GiB` | Live MTP (`k=3`) + Learned Eviction + Non-Uniform | **`6.91 tok/s`** | **+75.4%** | 77.4% (`3.28 tok/step`) | `-93 MiB` |
+| **Performance (Max 16 GB Speed)** | **`8G`** | `7.40 GiB` | Live MTP (`k=3`) + Learned Eviction + Non-Uniform | **`8.70 tok/s`** | **+120.8%** | 77.4% (`3.28 tok/step`) | **`0 MiB`** |
+
+> **Why `6G` or `8G` on 16 GB Macs?** macOS kernel wired memory (`~2.3 GiB`) + active desktop/Python RSS (`~3.2 GiB`) leaves `~10 GiB` of physical RAM total. Keeping Qnow at **`6G`** (alongside IDE/browser) or **`8G`** (peak speed) preserves `~3–5 GiB` of headroom so the VM compressor stays idle. (`10G–12G` tiers are intended for 24 GB+ Macs.)
+
+### Full Ablation Ladder (`8.0 GiB` Tier, 128 Tokens, `F_NOCACHE=1`)
+
+| Configuration | Decode tok/s | vs. 8G LRU | Cache Hit Rate | Demand SSD (MiB/t) | Swap Delta |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `LRU` (`k=0`, uniform) | `5.65` | baseline | 84.91% | 87.5 | +422 MiB |
+| `LRFU` + Phase 2 Non-Uniform Budget (`k=0`) | `6.21` | +9.9% | 85.61% | 83.5 | +460 MiB |
+| `S3-FIFO` + Non-Uniform (`k=0`) | `6.29` | +11.3% | 85.27% | 85.4 | +56 MiB |
+| `+ Goal #2 Learned Eviction` (`5.7 MiB`, `k=0`) | `6.48` | +14.7% | **87.51%** | **72.4** (**−17.3%**) | -6 MiB |
+| `+ Goal #1 Async Prefetch` (`21.5 MiB`, `d=2, k=0`) | `7.05` | +24.8% | **90.81%** | **53.3** | +34 MiB (`wait=0.26s`) |
+| **`+ Live MTP (k=3)` + Learned Eviction + Non-Uniform** | **`8.70`** | **+54.0%** | 82.39% | 97.8 | **`0 MiB`** |
+
+---
+
+## Quick Start
+
+### 1. One-Time Setup & Expert Repacking (Run Once — SSD-Safe per [SSD.md](SSD.md))
+```bash
+uv sync
+uv run python scripts/phase1/repack_experts.py
+```
+
+### 2. Run a Prompt Inline (Streaming Output + Stats)
+```bash
+uv run qnow run "Write a concise Python LRU cache." --ram-budget 8G
+# Or with <think> reasoning enabled:
+uv run qnow ask "Find all positive integers n where n^2 + 20n + 11 is a square." --think --ram-budget 8G
+```
+
+### 3. Start the OpenAI-Compatible Local Server (`/v1`)
+
+**Balanced multitasking (`6G` → `6.91 tok/s`):**
+```bash
+uv run qnow serve --ram-budget 6G --port 8080
+```
+
+**Peak 16 GB speed (`8G` → `8.70 tok/s`, `0 MiB` swap):**
+```bash
+uv run qnow serve --ram-budget 8G --port 8080
+```
+*(Or invoke directly via `uv run python -m qnow.cli serve --ram-budget 8G --port 8080`.)*
+
+### 3. Connect Clients (Unsloth Desktop, Open WebUI, Coding Agents, `curl`)
+- **Base URL:** `http://127.0.0.1:8080/v1`
+- **Model ID:** `qwen4-35b-a3b-qnow`
+- **API Key:** any non-empty string (e.g. `qnow`)
+- Supports **streaming SSE**, **`<think>...</think>` → `reasoning_content`** parsing, `/v1/chat/completions`, `/v1/completions`, `/v1/models`, and `/health`.
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen4-35b-a3b-qnow",
+    "messages": [{"role": "user", "content": "Write a concise Python LRU cache."}],
+    "max_tokens": 256,
+    "temperature": 0.0,
+    "stream": true
+  }'
+```
+
+---
+
+## Architecture Highlights
+- **Lazy Resident Backbone (`qnow/loader.py`):** Loads only the `2.82 GiB` text backbone (skipping vision and 18.1 GiB routed experts), pages the `10.73 GiB` PLE n-gram table directly from `.safetensors` via `os.pread()`, and fuses all 81 `GatedResidual` hyper-connection blocks via `@mx.compile`.
+- **In-Place Stacked `LayerSlotBank` + Fused `mx.gather_qmm` (`qnow/cache.py`, `qnow/moe_block.py`):** Executes all routed experts in **3 fused Metal kernels per layer** with Phase 2 non-uniform per-layer slot quotas and Phase 3 Goal #2 `EMA(h_L)` learned eviction (`5.71 MiB` fp16).
+- **Live MTP Speculative Decoding (`qnow/mtp.py`):** Loads only the `54.53 MiB` resident MTP backbone (paging `mtp.0` experts through the shared slot bank), drafts `k=3` tokens, and verifies all `k+1` tokens in one batched forward pass with exact hybrid DeltaNet + KV cache rollback.
+- **Offline Simulators & Predictors (`qnow/sim/`, `qnow/predictors/`):** Full Phase 2–3 pipeline (105k-token dense `int8` traces, Belady's OPT / S3-FIFO / LRFU / MTP simulator, and `22 MiB` Goal #1 vertical prefetch MLPs achieving `85.1%` R@12 at `d=1` and `81.1%` R@12 at `d=2`).

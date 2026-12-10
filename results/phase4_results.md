@@ -73,8 +73,10 @@ Comparing overlapped `async` `ctypes` `libc.pread()` vs. strictly `serialized` p
 2. **Why Prefetch Helps `k=0` but Hurts Live MTP:**
    - At `k=0`, each layer fetches only ~2 misses/step, leaving idle NVMe queue depth that `async` prefetch fills (`4.70 → 4.77 tok/s`, demand misses **−28%**).
    - Under Live MTP (`k=3`), batched verification already coalesces ~5–6 unique misses/layer into parallel `pread()`s at `0.386 ms/expert`. Adding speculative reads with ~45% waste saturates NVMe bandwidth (`0.386 → 0.533 ms/expert`), slowing MTP from `6.00` to `5.20 tok/s`.
-3. **Why `6.0 GiB` Outperforms `8.0 GiB` on a Multitasking 16 GB Mac:**
-   - Although `8.0 GiB` achieves a much higher cache hit rate (`87.3%` vs `76.2%`, cutting SSD traffic nearly in half to `73.8 MiB/tok`), wiring `7.6 GiB` of Metal memory on a 16 GB host leaves less headroom for macOS + IDE/browser, increasing per-expert I/O latency (`0.59–0.69 ms` vs `0.39–0.50 ms`). `8–10 GiB` is best reserved for dedicated mode with other apps closed.
+3. **Verified 16 GB M1 Pro RAM Sweet Spots (`6 GiB` vs `8 GiB` — avoid `10+ GiB` on 16 GB):**
+   - **`6.0 GiB` Balanced (`6.91 tok/s`, `-93 MiB` swap):** Best for heavy multitasking alongside IDE/browser.
+   - **`8.0 GiB` Performance (`8.70 tok/s`, `0 MiB` swap):** Best overall 16 GB speed (`7.6 GiB` wired + `2.3 GiB` macOS kernel + `~3.2 GiB` apps = `13.1 GiB`, leaving `~2.9 GiB` headroom).
+   - **`10.0 GiB` (`0.69–1.26 tok/s`):** Exceeds physical headroom on a 16 GB Mac (`9.9 GiB` wired + `2.3 GiB` kernel + `~3.5 GiB` apps ≈ `15.7 GiB`), triggering macOS VM compressor thrashing even with `iogpu.wired_limit_mb=13312`. Reserve `10–12 GiB` for 24 GB+ Macs.
 
 ---
 
