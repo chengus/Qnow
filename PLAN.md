@@ -99,12 +99,12 @@
 **Goal:** Train compact, microsecond-latency predictors locally on the M1 Pro that measurably beat the Phase 2 baselines on held-out traces.
 
 **Tasks:**
-- [ ] 1. **Goal #1 — Vertical Prefetch Predictor (`qnow/predictors/prefetch.py`):**
+- [x] 1. **Goal #1 — Vertical Prefetch Predictor (`qnow/predictors/prefetch.py`):**
    * Architecture: Tiny per-layer bottleneck MLP (`2048 -> 128 -> 256` per layer $\approx$ 15–25 MB total across 40 layers).
    * Input: Layer $L$'s hidden state $h_L$ (optionally concatenated with layer $L$'s routing summary).
    * Target: Layer $L+d$'s router distribution (trained with KL-divergence + top-$k$ binary cross-entropy) for $d = 1, 2$ (and $d = 3$ if Phase 1 SSD latency exceeds 2 layer times).
    * Evaluate **recall@8, recall@10, recall@12** vs. zero-shot router on held-out domains.
-- [ ] 2. **Goal #2 — Horizontal Reuse / Eviction Predictor (`qnow/predictors/eviction.py`):** *(proceed if Phase 2 shows meaningful headroom over LRFU)*
+- [x] 2. **Goal #2 — Horizontal Reuse / Eviction Predictor (`qnow/predictors/eviction.py`):** *(proceed if Phase 2 shows meaningful headroom over LRFU)*
    * Architecture: Tiny head taking a rolling `EMA(h_L)` (capturing current topic/domain) + lightweight recency/frequency features $\rightarrow$ predicts probability of reuse within the next $N \in \{16, 32, 64\}$ tokens for each of the 256 experts.
    * Combine with the **non-uniform per-layer cache quotas** discovered in Phase 2.
    * Validate in `cache_sim.py`: must beat `LRFU + per-layer budgeting` on held-out traces.
