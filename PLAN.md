@@ -71,7 +71,7 @@
 **Goal:** Measure the **theoretical ceiling (Belady's OPT)**, **zero-shot prefetch recall**, and **MTP multi-token amortization** offline before spending time training predictors.
 
 **Tasks:**
-- [ ] 1. **Trace collector (`scripts/phase2/collect_traces.py`):**
+- [x] 1. **Trace collector (`scripts/phase2/collect_traces.py`):**
    * Run the Phase 1 runtime across a diverse prompt suite (~50k–200k tokens: Python/C++ code, technical chat, `<think>` math reasoning, long prose).
    * Log compact routing traces (`top_8_ids` as `uint8`, `top_8_weights` as `float16` $\approx$ 64 MB total—SSD-safe).
    * For prefetch training data, either subsample `int8`-quantized hidden states $h_L$ (1 in 4–8 tokens) or stream them directly into an in-memory training buffer so raw hidden states don't hammer the SSD.
