@@ -75,7 +75,7 @@
    * Run the Phase 1 runtime across a diverse prompt suite (~50k–200k tokens: Python/C++ code, technical chat, `<think>` math reasoning, long prose).
    * Log compact routing traces (`top_8_ids` as `uint8`, `top_8_weights` as `float16` $\approx$ 64 MB total—SSD-safe).
    * For prefetch training data, either subsample `int8`-quantized hidden states $h_L$ (1 in 4–8 tokens) or stream them directly into an in-memory training buffer so raw hidden states don't hammer the SSD.
-- [ ] 2. **MTP-aware offline cache simulator (`qnow/sim/cache_sim.py`):**
+- [x] 2. **MTP-aware offline cache simulator (`qnow/sim/cache_sim.py`):**
    * Replay routing traces across the full dynamic range (**1.5 GB, 3 GB, 6 GB, 8 GB, and 10 GB** expert cache budgets) for **both** standard decode ($k = 0$, 1 token/step) and **simulated MTP verification** ($k = 2, 3, 4$ drafted tokens grouped per step at realistic 60–80% acceptance rates).
    * Benchmark:
      * **LRU** (floor)
@@ -84,7 +84,7 @@
      * **Belady's OPT** (clairvoyant oracle—theoretical ceiling)
    * Measure **SSD bytes read per accepted token** across $k = 0, 2, 3, 4$ to find the MTP sweet spot before expert-union blowup.
    * **Per-layer entropy analysis:** Measure expert reuse/entropy per layer and simulate **non-uniform per-layer slot allocation** vs. uniform slots across all 40 layers.
-- [ ] 3. **Offline prefetch simulator (`qnow/sim/prefetch_sim.py`):**
+- [x] 3. **Offline prefetch simulator (`qnow/sim/prefetch_sim.py`):**
    * Measure **zero-shot router reuse** ($W_{L+d} h_L$) recall at lookahead depths $d = 1, 2, 3$ and speculative fetch counts $m = 8, 10, 12$ for both $T = 1$ and MTP mini-batches ($T = k + 1$).
 
 **Exit Gate (Data-Driven Go/No-Go):**
