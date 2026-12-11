@@ -20,6 +20,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 import ctypes
 import ctypes.util
 from dataclasses import dataclass
+import mmap
 from pathlib import Path
 import queue
 import time
@@ -40,7 +41,7 @@ MIB = 1024**2
 
 def _load_libc_pread() -> Any:
     libc_name = ctypes.util.find_library("c") or "libc.dylib"
-    libc = ctypes.CDLL(libc_name, use_errno=True)
+    libc = ctypes.CDLL(libc_name)
     pread_fn = libc.pread
     pread_fn.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64]
     pread_fn.restype = ctypes.c_ssize_t
@@ -48,7 +49,7 @@ def _load_libc_pread() -> Any:
 
 
 class PosixPreadPool:
-    """Thread pool performing GIL-free `libc.pread()` into reusable staging buffers."""
+    """Thread pool performing GIL-free `libc.pread()` into 4 KB page-aligned `mmap` slots."""
 
     def __init__(
         self,
@@ -60,35 +61,48 @@ class PosixPreadPool:
         self.expert_bytes = int(expert_bytes)
         self._pread = _load_libc_pread()
         self._pool = ThreadPoolExecutor(max_workers=max(1, int(num_threads)))
-        self._buf_queue: queue.Queue[ctypes.Array[ctypes.c_char]] = queue.Queue()
-        for _ in range(max(num_threads * 2, int(num_staging_buffers))):
-            self._buf_queue.put(ctypes.create_string_buffer(self.expert_bytes))
+        self._num_slots = max(num_threads * 2, int(num_staging_buffers))
+        self._mm = mmap.mmap(-1, self._num_slots * self.expert_bytes)
+        self._buf = np.frombuffer(self._mm, dtype=np.uint8).reshape(
+            self._num_slots, self.expert_bytes
+        )
+        self._base_ptr = int(self._buf.ctypes.data)
+        self._slot_queue: queue.Queue[int] = queue.Queue()
+        for sid in range(self._num_slots):
+            self._slot_queue.put(sid)
 
-    def pread_raw(
-        self,
-        fd: int,
-        offset: int,
-    ) -> bytes:
-        """Read one expert via GIL-free `libc.pread()` (no MLX calls on worker thread)."""
-        buf = self._buf_queue.get()
+    def pread_slot(self, fd: int, offset: int) -> int:
+        """Read one expert into a 4 KB aligned `mmap` slot and return its `slot_id` (zero copy)."""
+        sid = self._slot_queue.get()
         try:
-            n = self._pread(fd, ctypes.addressof(buf), self.expert_bytes, offset)
+            ptr = self._base_ptr + sid * self.expert_bytes
+            n = self._pread(fd, ptr, self.expert_bytes, offset)
             if n != self.expert_bytes:
-                err = ctypes.get_errno()
-                raise OSError(err, f"libc.pread short read: {n} != {self.expert_bytes} (errno={err})")
-            return buf.raw
-        finally:
-            self._buf_queue.put(buf)
+                raise OSError(f"libc.pread short read: {n} != {self.expert_bytes}")
+            return sid
+        except BaseException:
+            self._slot_queue.put(sid)
+            raise
 
-    def submit(
-        self,
-        fd: int,
-        offset: int,
-    ) -> Future[bytes]:
-        return self._pool.submit(self.pread_raw, fd, offset)
+    def get_view(self, sid: int) -> np.ndarray:
+        return self._buf[sid]
+
+    def release_slot(self, sid: int) -> None:
+        self._slot_queue.put(sid)
+
+    def submit(self, fd: int, offset: int) -> Future[int]:
+        return self._pool.submit(self.pread_slot, fd, offset)
 
     def close(self) -> None:
-        self._pool.shutdown(wait=False)
+        self._pool.shutdown(wait=True)
+        if getattr(self, "_buf", None) is not None:
+            self._buf = None
+        if getattr(self, "_mm", None) is not None:
+            try:
+                self._mm.close()
+            except Exception:
+                pass
+            self._mm = None
 
 
 # ---------------------------------------------------------------------------
@@ -351,8 +365,8 @@ class AsyncExpertPrefetcher:
             num_threads=io_threads,
             num_staging_buffers=max(24, prefetch_m * 4),
         )
-        self._inflight: dict[str, dict[int, Future[bytes]]] = {}
-        self._detached_reads: set[Future[bytes]] = set()
+        self._inflight: dict[str, dict[int, Future[int]]] = {}
+        self._detached_reads: set[Future[int]] = set()
         self.stats = PrefetchStats()
 
     def build_prediction_for_layer(
@@ -418,7 +432,23 @@ class AsyncExpertPrefetcher:
         self.stats.predict_seconds += time.perf_counter() - t0
         self.submit_predicted(tgt_key, pred_eids)
 
-    def claim_for_layer(self, layer_key: str, misses: list[int]) -> dict[int, Future[bytes]]:
+    def get_slot_view(self, sid: int) -> np.ndarray:
+        return self._pool.get_view(sid)
+
+    def release_slots(self, sids: list[int]) -> None:
+        for sid in sids:
+            self._pool.release_slot(sid)
+
+    def _release_future_slot(self, future: Future[int]) -> None:
+        if future.cancelled():
+            return
+        try:
+            sid = future.result()
+        except Exception:
+            return
+        self._pool.release_slot(sid)
+
+    def claim_for_layer(self, layer_key: str, misses: list[int]) -> dict[int, Future[int]]:
         """Hand off reads for routed misses. Discard unused predictions without waiting."""
         inflight = self._inflight.pop(layer_key, None)
         if not inflight:
@@ -432,12 +462,13 @@ class AsyncExpertPrefetcher:
             self._discard(future)
         return selected
 
-    def _discard(self, future: Future[bytes]) -> None:
+    def _discard(self, future: Future[int]) -> None:
         if future.cancel():
             self.stats.cancelled += 1
             self.stats.bytes_prefetched -= self.slot_bank.store.expert_bytes
             return
         self.stats.wasted += 1
+        future.add_done_callback(self._release_future_slot)
         if not future.done():
             self._detached_reads.add(future)
 

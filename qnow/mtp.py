@@ -58,10 +58,75 @@ class Qwen4MTPDrafter(nn.Module):
         self.layers = [DecoderLayer(mtp_args, layer_idx=0)]
         self.hyper_connection_mixer = GatedResidual(mtp_args, use_combine=False)
 
+        from mlx_lm.layers.attention import create_attention_mask
+
+        self._create_attention_mask = create_attention_mask
+        self._compiled_project: Any | None = None
+
+    def compile_ops(self) -> None:
+        """Compile the input projection block (`pre_fc_norm_*` + `fc_*` + fuse) once weights are loaded."""
+        hc = self.hc
+        d = self.d
+        norm_emb = self.pre_fc_norm_embedding
+        fc_emb = self.fc_embedding
+        norm_h = self.pre_fc_norm_hidden
+        fc_h = self.fc_hidden
+
+        def _project(emb_raw: mx.array, hidden_4stream: mx.array) -> tuple[mx.array, mx.array]:
+            emb = norm_emb(emb_raw)
+            emb_proj = fc_emb(emb)
+            h_norm = norm_h(hidden_4stream)
+            h_streams = h_norm.reshape(*h_norm.shape[:-1], hc, d)
+            h_proj = fc_h(h_streams)
+            h_in = (h_proj + emb_proj[..., None, :]).reshape(*emb.shape[:-1], hc * d)
+            return emb, h_in
+
+        self._compiled_project = mx.compile(_project)
+
     def make_cache(self) -> Any:
         from mlx_lm.models.cache import CacheList, KVCache
 
         return CacheList(KVCache(), KVCache())
+
+    def _build_h_in(
+        self,
+        ids: mx.array,
+        hidden_4stream: mx.array,
+        embed_tokens: nn.Module,
+    ) -> tuple[mx.array, mx.array]:
+        emb_raw = embed_tokens(ids)
+        if self._compiled_project is not None:
+            return self._compiled_project(emb_raw, hidden_4stream)
+        emb = self.pre_fc_norm_embedding(emb_raw)
+        emb_proj = self.fc_embedding(emb)  # (B, S, D)
+
+        h_norm = self.pre_fc_norm_hidden(hidden_4stream)  # (B, S, 4*D)
+        h_streams = h_norm.reshape(*h_norm.shape[:-1], self.hc, self.d)
+        h_proj = self.fc_hidden(h_streams)  # (B, S, 4, D)
+
+        h_in = (h_proj + emb_proj[..., None, :]).reshape(*ids.shape, self.hc * self.d)
+        return emb, h_in
+
+    def refresh_cache(
+        self,
+        ids: mx.array,
+        hidden_4stream: mx.array,
+        cache: Any,
+        *,
+        embed_tokens: nn.Module,
+    ) -> mx.array:
+        """Update `mtp_cache` (self_attn + indexer KV) WITHOUT running dead MoE/lm_head.
+
+        Since `layers[0].mlp` (`mtp.0` SSD-paged MoE), `hyper_connection_mixer`, and
+        the `515 MiB` `lm_head` never touch `cache`, skipping them during prompt
+        priming and per-step MTP KV refresh is 100% bit-exact while eliminating
+        dead SSD reads, GPU syncs, and 515 MiB of DRAM traffic every verify step.
+        """
+        emb, h_in = self._build_h_in(ids, hidden_4stream, embed_tokens)
+        mask = self._create_attention_mask(emb, cache=cache[0] if cache is not None else None)
+        layer0 = self.layers[0]
+        x, _ = layer0.attn_hyper_connection(h_in)
+        return layer0.self_attn(x, mask, cache)
 
     def __call__(
         self,
@@ -77,17 +142,8 @@ class Qwen4MTPDrafter(nn.Module):
         Returns `(logits, h_out_4stream)` where `h_out_4stream` can feed the
         next autoregressive MTP draft step.
         """
-        from mlx_lm.layers.attention import create_attention_mask
-
-        emb = self.pre_fc_norm_embedding(embed_tokens(ids))
-        emb_proj = self.fc_embedding(emb)  # (B, S, D)
-
-        h_norm = self.pre_fc_norm_hidden(hidden_4stream)  # (B, S, 4*D)
-        h_streams = h_norm.reshape(*h_norm.shape[:-1], self.hc, self.d)
-        h_proj = self.fc_hidden(h_streams)  # (B, S, 4, D)
-
-        h_in = (h_proj + emb_proj[..., None, :]).reshape(*ids.shape, self.hc * self.d)
-        mask = create_attention_mask(emb, cache=cache[0] if cache is not None else None)
+        emb, h_in = self._build_h_in(ids, hidden_4stream, embed_tokens)
+        mask = self._create_attention_mask(emb, cache=cache[0] if cache is not None else None)
         h_out = self.layers[0](h_in, mask=mask, conv_mask=None, cache=cache, ids=ids)
         mixed = self.hyper_connection_mixer(h_out)
         logits = lm_head(mixed)
@@ -162,6 +218,7 @@ def load_mtp_drafter(
     drafter.load_weights(list(weights.items()), strict=True)
     mx.eval(drafter.parameters())
     drafter.eval()
+    drafter.compile_ops()
 
     loaded_bytes = sum(v.nbytes for v in weights.values())
     num_tensors = len(weights)
@@ -572,14 +629,13 @@ def mtp_generate(
     # Prime MTP KV cache on prompt positions [0 .. P-2] paired with shifted tokens [1 .. P-1]
     if len(prompt_ids) > 1:
         shifted_ids = mx.array([prompt_ids[1:]], dtype=mx.int32)
-        _mtp_logits, _ = drafter(
+        drafter.refresh_cache(
             shifted_ids,
             h_4stream[:, :-1, :],
             mtp_cache,
             embed_tokens=embed_tokens,
-            lm_head=lm_head,
         )
-        mx.eval(_mtp_logits)
+        mx.eval(*mtp_cache.state)
     t_prefill = time.perf_counter() - t_pre0
 
     # --- Decode loop with MTP drafting + batched verification ---
@@ -624,8 +680,9 @@ def mtp_generate(
         rollback_rec.begin()
         v_logits, v_h = target_forward_with_hidden(model, v_inp, target_cache)
         rollback_rec.end()
-        target_preds = [int(t) for t in mx.argmax(v_logits[0], axis=-1).tolist()]
-        mx.eval(v_h)
+        pred_arr = mx.argmax(v_logits[0], axis=-1)
+        mx.eval(pred_arr, v_h)
+        target_preds = [int(t) for t in pred_arr.tolist()]
         stats.verify_seconds += time.perf_counter() - t_v0
         stats.verify_steps += 1
 
@@ -653,14 +710,13 @@ def mtp_generate(
             _trim_kv_cache_to(mtp_cache, mtp_pre_off)
             if n_draft_acc > 0:
                 mtp_sync_ids = mx.array([verify_seq[1 : n_draft_acc + 1]], dtype=mx.int32)
-                _ml, _ = drafter(
+                drafter.refresh_cache(
                     mtp_sync_ids,
                     v_h[:, :n_draft_acc, :],
                     mtp_cache,
                     embed_tokens=embed_tokens,
-                    lm_head=lm_head,
                 )
-                mx.eval(_ml)
+                mx.async_eval(*mtp_cache.state)
             stats.rollback_seconds += time.perf_counter() - t_r0
         else:
             # All k drafts accepted: refresh MTP KV with exact target hidden states
@@ -668,14 +724,13 @@ def mtp_generate(
             anchor_h = v_h[:, -1:, :]
             _trim_kv_cache_to(mtp_cache, mtp_pre_off)
             mtp_sync_ids = mx.array([verify_seq[1 : k + 1]], dtype=mx.int32)
-            _ml, _ = drafter(
+            drafter.refresh_cache(
                 mtp_sync_ids,
                 v_h[:, :k, :],
                 mtp_cache,
                 embed_tokens=embed_tokens,
-                lm_head=lm_head,
             )
-            mx.eval(_ml)
+            mx.async_eval(*mtp_cache.state)
 
         for tok in accepted_new:
             generated.append(tok)

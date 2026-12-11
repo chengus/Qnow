@@ -155,6 +155,7 @@ class PagedSwitchGLU(nn.Module):
         chunks = self.slot_bank.fetch_slot_chunks(
             self.layer_key, unique_eids, on_eviction_needed=on_evict, prefetcher=prefetcher
         )
+        on_layer_complete = self.slot_bank.on_layer_complete
 
         # Fast path (100% of decode T=1 and MTP verification T=2..5):
         # All unique experts live in pre-allocated LayerSlotBank -> 3 fused mx.gather_qmm calls!
@@ -166,6 +167,8 @@ class PagedSwitchGLU(nn.Module):
             x_in = mx.expand_dims(x, (-2, -3))  # (B, S, 1, 1, D)
             out = self._gather_glu(x_in, bank, slot_indices).squeeze(-2)
             mx.async_eval(out)
+            if on_layer_complete is not None:
+                on_layer_complete(self.layer_key, idx_flat, K)
             return out
 
         # Long prompt prefill chunked path (len(unique_eids) > cap):
@@ -198,7 +201,10 @@ class PagedSwitchGLU(nn.Module):
         inv_order = [0] * (N * K)
         for out_i, flat_p in enumerate(flat_positions):
             inv_order[flat_p] = out_i
-        return all_y[mx.array(inv_order, dtype=mx.uint32)].reshape(B, S, K, D)
+        out = all_y[mx.array(inv_order, dtype=mx.uint32)].reshape(B, S, K, D)
+        if on_layer_complete is not None:
+            on_layer_complete(self.layer_key, idx_flat, K)
+        return out
 
 
 def attach_slot_bank(

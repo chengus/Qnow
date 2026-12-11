@@ -13,6 +13,7 @@ Plugs directly into Unsloth Desktop, Open WebUI, Cursor, Continue, and CLI agent
 
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass
 import gc
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,8 +25,11 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator
 import uuid
+
+if TYPE_CHECKING:
+    from qnow.tui import LiveStats
 
 MIB = 1024**2
 GIB = 1024**3
@@ -293,21 +297,37 @@ class QnowEngine:
             item = self._req_queue.get()
             if item is None:
                 break
-            prompt_ids, max_tokens, temperature, top_p, out_q, cancel_ev = item
+            prompt_ids, max_tokens, temperature, top_p, out_q, cancel_ev, live, trace_done = item
+            self.slot_bank.on_lookup = live.record_lookup if live is not None else None
+            recording = live is not None and live.trace is not None
+            self.slot_bank.on_layer_complete = live.record_layer if recording else None
             try:
-                for ev in self._stream_tokens_on_worker(
+                completed = False
+                stream = self._stream_tokens_on_worker(
                     prompt_ids,
                     max_tokens=max_tokens,
                     temperature=temperature,
                     top_p=top_p,
                     cancel_ev=cancel_ev,
-                ):
-                    out_q.put(ev)
-                    if cancel_ev.is_set():
-                        break
+                    live=live,
+                )
+                with closing(stream):
+                    for ev in stream:
+                        completed = ev["type"] == "done"
+                        if recording and completed:
+                            live.record_result(ev)
+                        out_q.put(ev)
+                        if completed or cancel_ev.is_set():
+                            break
+                if recording and not completed:
+                    live.record_result({"type": "cancelled"})
             except BaseException as exc:
                 out_q.put({"type": "error", "error": exc})
             finally:
+                self.slot_bank.on_lookup = None
+                self.slot_bank.on_layer_complete = None
+                if trace_done is not None:
+                    trace_done.set()
                 out_q.put(None)
 
         if self.prefetcher is not None:
@@ -354,14 +374,21 @@ class QnowEngine:
         max_tokens: int = 512,
         temperature: float = 0.0,
         top_p: float = 0.95,
+        live: LiveStats | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Thread-safe generator dispatching inference onto the dedicated MLX GPU thread."""
         out_q: queue.Queue[Any] = queue.Queue()
         cancel_ev = threading.Event()
-        self._req_queue.put((prompt_ids, max_tokens, temperature, top_p, out_q, cancel_ev))
+        poll_interval = live.refresh_seconds if live is not None and live.dashboard else None
+        trace_done = threading.Event() if live is not None and live.trace is not None else None
+        self._req_queue.put((prompt_ids, max_tokens, temperature, top_p, out_q, cancel_ev, live, trace_done))
         try:
             while True:
-                ev = out_q.get()
+                try:
+                    ev = out_q.get(timeout=poll_interval)
+                except queue.Empty:
+                    yield {"type": "heartbeat"}
+                    continue
                 if ev is None:
                     break
                 if ev.get("type") == "error":
@@ -369,6 +396,8 @@ class QnowEngine:
                 yield ev
         finally:
             cancel_ev.set()
+            if trace_done is not None:
+                trace_done.wait()
 
     def _stream_tokens_on_worker(
         self,
@@ -378,6 +407,7 @@ class QnowEngine:
         temperature: float = 0.0,
         top_p: float = 0.95,
         cancel_ev: threading.Event | None = None,
+        live: LiveStats | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Run inference strictly on the dedicated MLX worker thread."""
         import mlx.core as mx
@@ -392,6 +422,9 @@ class QnowEngine:
 
         if True:
             use_mtp_here = self.drafter is not None and temperature <= 1e-6 and self.cfg.draft_k > 0
+            recording = live is not None and live.trace is not None
+            if live is not None:
+                live.mtp_enabled = use_mtp_here
             sampler = make_sampler(temp=temperature, top_p=top_p)
 
             if self.eviction_rt is not None:
@@ -414,6 +447,11 @@ class QnowEngine:
 
             # --- Prefill ---
             t_pre0 = time.perf_counter()
+            source_forward = 0
+            if live is not None:
+                live.start_phase("Prefill", t_pre0)
+            if recording:
+                source_forward = live.record_forward("prefill", prompt_ids, 0)
             inp = mx.array([prompt_ids], dtype=mx.int32)
             if use_mtp_here:
                 logits, h_4stream = target_forward_with_hidden(self.model, inp, target_cache)
@@ -421,25 +459,29 @@ class QnowEngine:
                 anchor_h = h_4stream[:, -1:, :]
                 mx.eval(anchor_h)
                 if len(prompt_ids) > 1:
-                    shifted = mx.array([prompt_ids[1:]], dtype=mx.int32)
-                    _ml, _ = self.drafter(
+                    shifted_ids = prompt_ids[1:]
+                    if recording:
+                        live.record_forward("mtp_warmup", shifted_ids, 1)
+                    shifted = mx.array([shifted_ids], dtype=mx.int32)
+                    self.drafter.refresh_cache(
                         shifted,
                         h_4stream[:, :-1, :],
                         mtp_cache,
                         embed_tokens=embed_tokens,
-                        lm_head=lm_head,
                     )
-                    mx.eval(_ml)
+                    mx.eval(*mtp_cache.state)
             else:
                 logits = self.model(inp, cache=target_cache)
                 first_tok_arr = sampler(logits[:, -1, :])
                 mx.eval(first_tok_arr)
                 first_tok = int(first_tok_arr.item())
             t_prefill = time.perf_counter() - t_pre0
-
-            self.slot_bank.stats.reset()
             if self.prefetcher is not None:
                 self.prefetcher.flush()
+            if live is not None:
+                live.finish_prefill(t_prefill)
+            self.slot_bank.stats.reset()
+            if self.prefetcher is not None:
                 self.prefetcher.stats.reset()
 
             # Incremental UTF-8 safe detokenization via cumulative prefix diff
@@ -452,12 +494,16 @@ class QnowEngine:
                 full = self.tokenizer.decode(gen_ids)
                 delta = full[len(prev_text) :]
                 prev_text = full
+                if live is not None:
+                    live.record_token(len(gen_ids), draft_acc_total, draft_total, tid, delta, source_forward)
                 return {"type": "token", "token_id": tid, "text": delta}
 
             t_dec0 = time.perf_counter()
             finish_reason = "length"
             draft_total = 0
             draft_acc_total = 0
+            if live is not None:
+                live.start_phase("Decode", t_dec0)
 
             try:
                 if first_tok in self.eos_ids:
@@ -475,7 +521,10 @@ class QnowEngine:
                         draft_ids: list[int] = []
                         cur_tok = anchor_tok
                         cur_h = anchor_h
-                        for _ in range(k):
+                        input_start = len(prompt_ids) + len(gen_ids) - 1
+                        for j in range(k):
+                            if recording:
+                                live.record_forward("mtp_draft", [cur_tok], input_start + j)
                             d_logits, cur_h = self.drafter(
                                 mx.array([[cur_tok]], dtype=mx.int32),
                                 cur_h,
@@ -490,13 +539,16 @@ class QnowEngine:
 
                         _, kv_snap = _snapshot_hybrid_cache(target_cache)
                         verify_seq = [anchor_tok] + draft_ids
+                        if recording:
+                            source_forward = live.record_forward("mtp_verify", verify_seq, input_start)
                         rollback_rec.begin()
                         v_logits, v_h = target_forward_with_hidden(
                             self.model, mx.array([verify_seq], dtype=mx.int32), target_cache
                         )
                         rollback_rec.end()
-                        target_preds = [int(t) for t in mx.argmax(v_logits[0], axis=-1).tolist()]
-                        mx.eval(v_h)
+                        pred_arr = mx.argmax(v_logits[0], axis=-1)
+                        mx.eval(pred_arr, v_h)
+                        target_preds = [int(t) for t in pred_arr.tolist()]
 
                         n_draft_acc = 0
                         for j in range(k):
@@ -515,26 +567,30 @@ class QnowEngine:
                             anchor_h = v_h[:, n_draft_acc : n_draft_acc + 1, :]
                             _trim_kv_cache_to(mtp_cache, mtp_pre_off)
                             if n_draft_acc > 0:
-                                _ml, _ = self.drafter(
-                                    mx.array([verify_seq[1 : n_draft_acc + 1]], dtype=mx.int32),
+                                replay_ids = verify_seq[1 : n_draft_acc + 1]
+                                if recording:
+                                    live.record_forward("mtp_replay", replay_ids, input_start + 1)
+                                self.drafter.refresh_cache(
+                                    mx.array([replay_ids], dtype=mx.int32),
                                     v_h[:, :n_draft_acc, :],
                                     mtp_cache,
                                     embed_tokens=embed_tokens,
-                                    lm_head=lm_head,
                                 )
-                                mx.eval(_ml)
+                                mx.async_eval(*mtp_cache.state)
                         else:
                             rollback_rec.clear()
                             anchor_h = v_h[:, -1:, :]
                             _trim_kv_cache_to(mtp_cache, mtp_pre_off)
-                            _ml, _ = self.drafter(
-                                mx.array([verify_seq[1 : k + 1]], dtype=mx.int32),
+                            replay_ids = verify_seq[1 : k + 1]
+                            if recording:
+                                live.record_forward("mtp_replay", replay_ids, input_start + 1)
+                            self.drafter.refresh_cache(
+                                mx.array([replay_ids], dtype=mx.int32),
                                 v_h[:, :k, :],
                                 mtp_cache,
                                 embed_tokens=embed_tokens,
-                                lm_head=lm_head,
                             )
-                            mx.eval(_ml)
+                            mx.async_eval(*mtp_cache.state)
 
                         hit_eos = False
                         for tok in accepted_new:
@@ -553,6 +609,8 @@ class QnowEngine:
                     # Standard k=0 decode (supports arbitrary temperature / top_p sampling)
                     cur_tok = first_tok
                     while len(gen_ids) < max_tokens:
+                        if recording:
+                            source_forward = live.record_forward("decode", [cur_tok], len(prompt_ids) + len(gen_ids) - 1)
                         logits = self.model(mx.array([[cur_tok]], dtype=mx.int32), cache=target_cache)
                         nxt_arr = sampler(logits[:, -1, :])
                         mx.eval(nxt_arr)
@@ -567,9 +625,13 @@ class QnowEngine:
                 c_stats = self.slot_bank.stats.summary()
                 if self.prefetcher is not None:
                     self.prefetcher.flush()
-                del target_cache, mtp_cache
-                mx.clear_cache()
-                gc.collect()
+                try:
+                    if live is not None:
+                        live.finish(t_decode, draft_acc_total, draft_total)
+                finally:
+                    del target_cache, mtp_cache
+                    mx.clear_cache()
+                    gc.collect()
 
             n_gen = len(gen_ids)
             decode_tok_s = max(1, n_gen - 1) / t_decode if (n_gen > 1 and t_decode > 0) else 0.0

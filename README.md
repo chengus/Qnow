@@ -46,6 +46,22 @@ uv run qnow run "Write a concise Python LRU cache." --ram-budget 8G
 uv run qnow ask "Find all positive integers n where n^2 + 20n + 11 is a square." --think --ram-budget 8G
 ```
 
+Add `--tui` for a live view of expert routing, cache occupancy, SSD reads, throughput, and MLX memory.
+
+```bash
+uv run qnow run "Explain how mixture-of-experts routing works." --ram-budget 8G --no-mtp --prefetch --tui
+```
+
+Use ↑/↓ or Page Up/Page Down to select a layer, and press `q` to exit. The expert map shows the latest unique IDs routed for that layer. `H` marks a resident hit, `P` marks a claimed prefetch, and `M` marks a demand read. Claimed prefetches count toward the served rate and may still incur wait time. Phase counters reset when prefill ends. The final view remains open for inspection.
+
+Add `--record-tui FILE` to save a JSONL trace with or without the dashboard. Use a new path for each run.
+
+```bash
+uv run qnow run "Explain how mixture-of-experts routing works." --ram-budget 8G --tui --record-tui routing.jsonl
+```
+
+Each `layer` record includes the expert IDs routed for each input position, the batch's hit/prefetch/miss lists (`layers[0].last_lookup`), slot occupancy, and cumulative phase statistics. Use `forward_id` to join layer and output-token records to the `forward` record with the input IDs and zero-based starting position. MTP verification can emit several tokens from one forward pass, and the trace also includes draft and replay passes. The file contains token IDs and generated text.
+
 ### 3. Start the OpenAI-Compatible Local Server (`/v1`)
 
 Balanced multitasking (`6G` → `6.91 tok/s`):

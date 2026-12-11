@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing, nullcontext
 from pathlib import Path
 import re
 import subprocess
 import sys
+from typing import TextIO
 
 from qnow.server import QnowEngine, ServerConfig, ThinkStreamParser, parse_ram_budget, serve
 
@@ -105,6 +107,15 @@ def _config_from_args(args: argparse.Namespace) -> ServerConfig:
 
 def run_inline(args: argparse.Namespace) -> None:
     """Run a single prompt inline, streaming tokens to stdout and printing stats at the end."""
+    try:
+        trace_file = args.record_tui.open("x", encoding="utf-8") if args.record_tui else nullcontext()
+    except OSError as exc:
+        raise SystemExit(f"qnow: could not open TUI recording: {exc}") from exc
+    with trace_file as trace:
+        _run_inline(args, trace)
+
+
+def _run_inline(args: argparse.Namespace, trace: TextIO | None) -> None:
     import mlx.core as mx
 
     swap_before = _get_swap_used_mib()
@@ -120,6 +131,27 @@ def run_inline(args: argparse.Namespace) -> None:
         prompt_ids, starts_in_think = engine.format_chat_prompt(
             messages, enable_thinking=args.think
         )
+        live = None
+        if args.tui or trace is not None:
+            from qnow.tui import LiveStats
+
+            live = LiveStats(
+                engine.slot_bank, engine.prefetcher, len(prompt_ids),
+                args.max_tokens, cfg.ram_budget_gib, dashboard=args.tui, trace=trace,
+            )
+        stream = engine.stream_tokens(
+            prompt_ids, max_tokens=args.max_tokens, temperature=args.temp, top_p=args.top_p, live=live,
+        )
+        if args.tui:
+            from qnow.tui import run_dashboard
+
+            try:
+                with closing(stream):
+                    run_dashboard(live, stream, starts_in_think=starts_in_think)
+            except KeyboardInterrupt:
+                print("[Interrupted]")
+            return
+
         parser = ThinkStreamParser(initially_in_think=starts_in_think)
         printed_think_header = False
         printed_answer_header = False
@@ -127,28 +159,24 @@ def run_inline(args: argparse.Namespace) -> None:
 
         print("\n" + "-" * 72, flush=True)
         try:
-            for ev in engine.stream_tokens(
-                prompt_ids,
-                max_tokens=args.max_tokens,
-                temperature=args.temp,
-                top_p=args.top_p,
-            ):
-                if ev["type"] == "done":
-                    done_ev = ev
-                    break
-                c_out, r_out = parser.feed(ev["text"])
-                if r_out:
-                    if not printed_think_header:
-                        sys.stdout.write("\033[2m<think>\n")
-                        printed_think_header = True
-                    sys.stdout.write(r_out)
-                    sys.stdout.flush()
-                if c_out:
-                    if printed_think_header and not printed_answer_header:
-                        sys.stdout.write("\n</think>\033[0m\n\n")
-                        printed_answer_header = True
-                    sys.stdout.write(c_out)
-                    sys.stdout.flush()
+            with closing(stream):
+                for ev in stream:
+                    if ev["type"] == "done":
+                        done_ev = ev
+                        break
+                    c_out, r_out = parser.feed(ev["text"])
+                    if r_out:
+                        if not printed_think_header:
+                            sys.stdout.write("\033[2m<think>\n")
+                            printed_think_header = True
+                        sys.stdout.write(r_out)
+                        sys.stdout.flush()
+                    if c_out:
+                        if printed_think_header and not printed_answer_header:
+                            sys.stdout.write("\n</think>\033[0m\n\n")
+                            printed_answer_header = True
+                        sys.stdout.write(c_out)
+                        sys.stdout.flush()
 
             c_rem, r_rem = parser.flush()
             if r_rem:
@@ -215,6 +243,11 @@ def build_parser() -> argparse.ArgumentParser:
     rp.add_argument("--temp", type=float, default=0.0, help="Sampling temperature (0.0 = greedy + Live MTP)")
     rp.add_argument("--top-p", type=float, default=0.95, help="Top-p sampling (default: 0.95)")
     rp.add_argument("--think", action="store_true", help="Enable Qwen4 <think> reasoning mode")
+    rp.add_argument("--tui", action="store_true", help="Show a live terminal dashboard for inference and expert routing")
+    rp.add_argument(
+        "--record-tui", type=Path, metavar="FILE",
+        help="Record all layer lookups and generated tokens to a new JSONL file, with or without --tui",
+    )
     _add_engine_args(rp)
 
     # --- `qnow serve` ---
@@ -242,6 +275,8 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "serve":
         serve(_config_from_args(args))
     elif args.command in ("run", "ask", "gen"):
+        if args.tui and not (sys.stdin.isatty() and sys.stdout.isatty()):
+            parser.error("--tui requires an interactive terminal")
         run_inline(args)
 
 

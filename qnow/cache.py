@@ -809,6 +809,8 @@ class ExpertSlotBank:
             for k in keys
         }
         self.stats = CacheStats()
+        self.on_lookup: Callable[[str, list[int], dict[int, Future[bytes]], list[int]], None] | None = None
+        self.on_layer_complete: Callable[[str, list[int], int], None] | None = None
 
     def get_bank(self, layer_key: str) -> LayerSlotBank:
         return self._banks[layer_key]
@@ -902,11 +904,26 @@ class ExpertSlotBank:
         layer_key: str,
         misses: list[int],
         pinned: set[int],
-        prefetched: dict[int, Future[bytes]],
+        prefetched: dict[int, Future[int]],
         prefetcher: AsyncExpertPrefetcher | None,
     ) -> None:
         prefetched_ids = [eid for eid in misses if eid in prefetched] if prefetched else []
         demand_ids = [eid for eid in misses if eid not in prefetched] if prefetched_ids else misses
+
+        # Fast path: single prefetched miss with 0 demand misses -> direct zero-copy transfer!
+        if not demand_ids and len(prefetched_ids) == 1 and prefetcher is not None:
+            t0 = time.perf_counter()
+            sid = prefetched[prefetched_ids[0]].result()
+            wait_seconds = time.perf_counter() - t0
+            try:
+                view = prefetcher.get_slot_view(sid)
+                stacked = _staging_to_stacked_tensors(view[None, :], 1, self.store.layout)
+            finally:
+                prefetcher.release_slots([sid])
+            slot_indices = [self._alloc_slot_for(layer_key, prefetched_ids[0], pinned)]
+            self._banks[layer_key].scatter_batch(slot_indices, stacked)
+            prefetcher.record_inserted(1, wait_seconds)
+            return
 
         # Start the uncovered reads while the selected prefetches are still running.
         t0 = time.perf_counter()
@@ -920,10 +937,16 @@ class ExpertSlotBank:
 
         wait_seconds = 0.0
         load_order = demand_ids
-        if prefetched_ids:
+        if prefetched_ids and prefetcher is not None:
             t0 = time.perf_counter()
-            for row, eid in enumerate(prefetched_ids, start=len(demand_ids)):
-                staging[row] = np.frombuffer(prefetched[eid].result(), dtype=np.uint8)
+            sids: list[int] = []
+            try:
+                for row, eid in enumerate(prefetched_ids, start=len(demand_ids)):
+                    sid = prefetched[eid].result()
+                    sids.append(sid)
+                    staging[row] = prefetcher.get_slot_view(sid)
+            finally:
+                prefetcher.release_slots(sids)
             wait_seconds = time.perf_counter() - t0
             load_order = demand_ids + prefetched_ids
 
@@ -962,6 +985,8 @@ class ExpertSlotBank:
         self.stats.misses += n_misses
         self.stats.per_layer_hits[layer_key] = self.stats.per_layer_hits.get(layer_key, 0) + n_hits
         self.stats.per_layer_misses[layer_key] = self.stats.per_layer_misses.get(layer_key, 0) + n_misses
+        if self.on_lookup is not None:
+            self.on_lookup(layer_key, hits, prefetched, misses)
 
         for eid in hits:
             pol.on_access(eid)
