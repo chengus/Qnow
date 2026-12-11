@@ -76,6 +76,12 @@ def _add_engine_args(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--prefetch-depth", type=int, default=2, choices=[1, 2])
     sp.add_argument("--prefetch-m", type=int, default=8)
     sp.add_argument("--w-ctx", type=float, default=0.6)
+    sp.add_argument(
+        "--eviction-refresh-interval",
+        type=int,
+        default=8,
+        help="Re-evaluate learned eviction EMA head every N evictions per layer (default: 8)",
+    )
     sp.add_argument("--io-threads", type=int, default=8)
     sp.add_argument("--allow-os-cache", action="store_true", help="Allow macOS page cache on expert files")
     sp.add_argument("--mlx-cache-limit", type=int, default=256)
@@ -97,6 +103,7 @@ def _config_from_args(args: argparse.Namespace) -> ServerConfig:
         prefetch_depth=args.prefetch_depth,
         prefetch_m=args.prefetch_m,
         w_ctx=args.w_ctx,
+        eviction_refresh_interval=args.eviction_refresh_interval,
         io_threads=args.io_threads,
         allow_os_cache=args.allow_os_cache,
         mlx_cache_limit_mib=args.mlx_cache_limit,

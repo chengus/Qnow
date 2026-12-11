@@ -1,8 +1,8 @@
 # Qnow — Phased Project Plan
 
-**Objective:** Run `unsloth/Qwen4-35B-A3B-MLX-4bit` smoothly on a **16 GB Mac M1 Pro** within a **user-configurable 6–8 GiB resident RAM sweet spot** (`6 GiB` for multitasking alongside IDE/browser, `8 GiB` for peak `8.70 tok/s` / `0 MiB` swap; see `RAM_BUDGET.md`), streaming inactive MoE experts and PLE n-gram rows read-only from the NVMe SSD, and using lightweight learned predictors + Live MTP to maximize throughput and cache hit rate.
+Objective: Run `unsloth/Qwen4-35B-A3B-MLX-4bit` smoothly on a 16 GB Mac M1 Pro within a user-configurable 6–10 GiB resident RAM sweet spot (`6G` for multitasking alongside IDE/browser at `9.37 tok/s`, `8G` for zero-swap daily driving at `9.90–11.61 tok/s`, `10G` for peak `14.11 tok/s` sustained decode; see `RAM_BUDGET.md`), streaming inactive MoE experts and PLE n-gram rows read-only from the NVMe SSD, and using lightweight learned predictors + Live MTP to maximize throughput and cache hit rate.
 
-**Target Ecosystem:** Drop-in MoE replacement for **`mlx-lm`** (with an OpenAI-compatible `/v1` server that plugs directly into **Unsloth Desktop**, Open WebUI, or coding agents).
+Target Ecosystem: Drop-in MoE replacement for `mlx-lm` (with an OpenAI-compatible `/v1` server that plugs directly into Unsloth Desktop, Open WebUI, or coding agents).
 
 ---
 
@@ -168,18 +168,29 @@
    * Add probability/logit confidence thresholding (`mtp_min_prob=0.02`) so MTP prefetch jumps from `54.2% → 86.0%` precision instead of saturating the NVMe queue with wasted speculative fetches.
 - [x] 5. **Vectorized eviction victim selection (`qnow/cache.py`):**
    * Replace O(cap) pure-Python `for`-loop scans in `LRFUPolicy` and `LearnedEvictionPolicy` with flat vectorized NumPy `argmin` arrays (`float64[256]`).
+- [x] 6. **C++ zero-copy `preadv` slot bank & native victim selection (`qnow/csrc/qnow_native.cpp`, `qnow/native.py`, `qnow/cache.py`, `qnow/cli.py`, `qnow/server.py`):**
+   * Auto-compile `qnow/csrc/qnow_native.cpp` into `qnow/_native.dylib` via `qnow/native.py` (`clang++ -O3 -std=c++20 -pthread`) on first import.
+   * Maintain a persistent C++ `PreadvPool` (`qnow_preadv_batch`) that issues POSIX `preadv()` syscalls directly into MLX's 9 unified-memory 4 KB page-aligned `MTLBuffer` slot banks (`LayerSlotBank`) — zero staging buffer RAM, zero `mx.array` copies, and zero `scatter_batch` Metal kernels (plus `qnow_copy_blob_to_slot` for prefetcher consumption).
+   * Implement C++ `qnow_select_victim_learned()` (~0.3 us per eviction) and set `--eviction-refresh-interval 8` as the default in `qnow/cli.py` and `ServerConfig` (`qnow/server.py`).
+   * Measured impact on 16 GB M1 Pro (`10G`, 2,012 `--think` tokens, `MTP k=3`, `prefetch=off`): prefill jumped `9.8 -> 18.6 tok/s` (+90%), MLX peak overhead dropped `+240 MiB -> +10 MiB` (`9.59 / 9.60 GiB`), and sustained decode reached **14.11 tok/s** (`89.0%` cache served, 83% MTP accepted, zero RAM pressure).
 
-**Exit Gate:** Bit-exact greedy parity (`100%` match across all configs), flat steady-state swap, and measurable wall-clock speedup on `6G` and `8G` M1 Pro benchmarks (both 128-token ablation and sustained `--think` generation).
+Exit Gate: Bit-exact greedy parity (`100%` match across all configs), flat steady-state swap, and verified `14.11 tok/s` (`10G`), `9.90–11.61 tok/s` (`8G`), and `9.37 tok/s` (`6G`) sustained `--think` decode on 16 GB M1 Pro (see `results/summary.md`).
 
 ---
 
-## Proposed Repository Layout
+## Repository Layout
 
 ```text
 Qnow/
 ├── README.md
 ├── SSD.md
+├── RAM_BUDGET.md
 ├── PLAN.md
+├── results/
+│   ├── summary.md              # Full phase progression & latest M1 Pro benchmarks
+│   ├── phase2_task23.md        # Phase 2 offline simulation & non-uniform quotas
+│   ├── phase3.md               # Phase 3 prefetch & eviction predictor evals
+│   └── phase4_results.md       # Phase 4–6 ablations & optimization ladder
 ├── scripts/
 │   ├── phase0/
 │   │   └── inspect_model.py    # Phase 0: zero-RAM config + safetensors header audit
@@ -189,12 +200,19 @@ Qnow/
 │   └── phase2/
 │       └── collect_traces.py   # Phase 2: lightweight routing + hidden-state logger
 ├── qnow/
+│   ├── csrc/
+│   │   └── qnow_native.cpp     # C++ PreadvPool, MTLBuffer slot copy, victim select
+│   ├── native.py               # Auto-compiler & ctypes bindings for _native.dylib
 │   ├── loader.py               # Lazy MLX backbone loader (skips vision & routed experts)
-│   ├── cache.py                # Fixed-size slot bank + LRU / LRFU / Learned eviction
+│   ├── mlx_qwen4_moe.py        # Qwen4 MoE runtime patch
+│   ├── cache.py                # Fixed-size MTLBuffer slot bank + LRU / LRFU / Learned eviction
 │   ├── prefetcher.py           # Async pread() staging & deduplication
 │   ├── moe_block.py            # Drop-in Qwen4MoeSparseMoeBlock for mlx-lm
-│   ├── mtp.py                  # Phase 4: MTP speculative drafting & batched verification
+│   ├── mtp.py                  # Phase 4/6: MTP drafting, batched verify & zero-rerun rollback
 │   ├── server.py               # OpenAI-compatible /v1 wrapper
+│   ├── cli.py                  # CLI entrypoints (`qnow run`, `qnow ask`, `qnow serve`)
+│   ├── tui.py                  # Live routing/cache/memory TUI
+│   ├── trace.py                # JSONL routing trace recorder (`--record-tui`)
 │   ├── sim/
 │   │   ├── cache_sim.py        # LRU, LRFU, S3-FIFO, Belady's OPT, per-layer budgeting
 │   │   └── prefetch_sim.py     # Zero-shot vs. trained MLP recall@k simulator

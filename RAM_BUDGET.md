@@ -53,18 +53,18 @@ Generated and verified via [`scripts/phase0/inspect_model.py`](scripts/phase0/in
 
 ## 3. Dynamic 4–12 GiB RAM Budget Tiers (16 GB Mac M1 Pro)
 
-- **Runtime + Staging Overhead:** `220–300 MiB` covering Python + MLX Metal runtime, pre-allocated prefetch staging buffers (`14.5 MiB` for `T=1` up to `58 MiB` for MTP `T=4`), PLE row buffers, and trained predictor weights (`<30 MiB` in Phase 3+).
-- **Slot Bank Math:** Every row below satisfies `Slots = PerLayer × Layers`, `SlotBank = Slots × 1.8125 MiB` exactly, and `PerLayer ≥ 11 > top_k (8)`. Tiers with `(+MTP)` share the slot bank across all **41 routed layers** (`10,496` total experts).
+- Runtime + Staging Overhead: `220–300 MiB` covering Python + MLX Metal runtime, PLE row buffers, and trained predictor weights (`<30 MiB` in Phase 3+). With the C++ zero-copy `preadv` slot bank (`qnow/csrc/qnow_native.cpp`, `qnow/native.py`), demand reads write directly into MLX's 9 unified-memory `MTLBuffer` slot banks with zero staging-buffer RAM and zero Metal scatter copies—cutting measured MLX peak overhead from `+240 MiB` down to `+10 MiB` (`9.59 GiB` active / `9.60 GiB` peak at `10G`). Optional `--prefetch` uses pre-allocated staging buffers (`14.5 MiB` for `T=1` up to `58 MiB` for MTP `T=4`).
+- Slot Bank Math: Every row below satisfies `Slots = PerLayer × Layers`, `SlotBank = Slots × 1.8125 MiB` exactly, and `PerLayer ≥ 11 > top_k (8)`. Tiers with `(+MTP)` share the slot bank across all 41 routed layers (`10,496` total experts).
 
 | Tier | Target Cap | Backbone | KV + State (Context) | Runtime + Staging | Expert Slot Bank (Exact) | Slots (Per Layer) | % of Routed Experts |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Tight** | **4.0 GiB** | 2.82 GiB (no MTP) | 0.14 GiB (4K) | 0.21 GiB (220 MiB) | **0.78 GiB** (797.5 MiB) | **440** (11 / 40L) | 4.3% (of 10,240) |
-| **Balanced (Recommended: Multitasking)** | **6.0 GiB** | 2.87 GiB (+MTP) | 0.24 GiB (8K) | 0.25 GiB (260 MiB) | **2.61 GiB** (2,675.2 MiB) | **1,476** (36 / 41L) | 14.1% (of 10,496) |
-| **Performance (Recommended: Max Speed on 16 GB)** | **8.0 GiB** | 2.87 GiB (+MTP) | 0.33 GiB (12K) | 0.27 GiB (280 MiB) | **4.50 GiB** (4,607.4 MiB) | **2,542** (62 / 41L) | 24.2% (of 10,496) |
-| **High-Cache (Max 16 GB Dedicated)** | **10.0 GiB** | 2.87 GiB (+MTP) | 0.41 GiB (16K) | 0.29 GiB (300 MiB) | **6.39 GiB** (6,539.5 MiB) | **3,608** (88 / 41L) | 34.4% (of 10,496) |
-| **Dedicated** *(24 GB+ Macs)* | **12.0 GiB** | 2.87 GiB (+MTP) | 0.41 GiB (16K) | 0.29 GiB (300 MiB) | **8.42 GiB** (8,620.2 MiB) | **4,756** (116 / 41L) | 45.3% (of 10,496) |
+| Tight | 4.0 GiB | 2.82 GiB (no MTP) | 0.14 GiB (4K) | 0.21 GiB (220 MiB) | 0.78 GiB (797.5 MiB) | 440 (11 / 40L) | 4.3% (of 10,240) |
+| Balanced (Multitasking) | 6.0 GiB | 2.87 GiB (+MTP) | 0.24 GiB (8K) | 0.25 GiB (260 MiB) | 2.61 GiB (2,675.2 MiB) | 1,476 (36 / 41L) | 14.1% (of 10,496) |
+| Performance (Daily Driver) | 8.0 GiB | 2.87 GiB (+MTP) | 0.33 GiB (12K) | 0.27 GiB (280 MiB) | 4.50 GiB (4,607.4 MiB) | 2,542 (62 / 41L) | 24.2% (of 10,496) |
+| High-Cache (Peak 16 GB) | 10.0 GiB | 2.87 GiB (+MTP) | 0.41 GiB (16K) | 0.29 GiB (300 MiB) | 6.39 GiB (6,539.5 MiB) | 3,608 (88 / 41L) | 34.4% (of 10,496) |
+| Dedicated (24 GB+ Macs) | 12.0 GiB | 2.87 GiB (+MTP) | 0.41 GiB (16K) | 0.29 GiB (300 MiB) | 8.42 GiB (8,620.2 MiB) | 4,756 (116 / 41L) | 45.3% (of 10,496) |
 
-> **Verified 16 GB M1 Pro Sweet Spots:** Keep `--ram-budget` at **`6G`** (`9.37 tok/s` sustained, ideal alongside IDE/browser), **`8G`** (`9.90–11.61 tok/s`, `-72 MiB` swap — zero-swap daily driver), or **`10G`** (**`13.60 tok/s`** sustained, `89.07%` hit rate, `+261.8 MiB` swap — unlocked in Phase 6 after zero-copy `mmap` staging eliminated >2 GiB of Python RSS churn). Reserve `12 GiB` for 24 GB+ Macs.
+> Verified 16 GB M1 Pro Sweet Spots (`MTP k=3`, `prefetch=off`, `--eviction-refresh-interval 8`): Keep `--ram-budget` at `6G` (`9.37 tok/s` sustained, `-8.0 MiB` swap, ideal alongside heavy IDE/browser use), `8G` (`9.90–11.61 tok/s` sustained, `7.39 / 7.73 GiB` MLX, `-72.0 MiB` swap — zero-swap daily driver), or `10G` (**`14.11 tok/s`** sustained over 2,012 `--think` tokens, `18.6 tok/s` prefill, `89.0%` served, `9.59 / 9.60 GiB` MLX active/peak with zero RAM pressure after the C++ zero-copy `preadv` slot bank eliminated staging copies and Python RSS churn). Reserve `12G` for 24 GB+ Macs.
 
 ---
 

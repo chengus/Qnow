@@ -137,6 +137,7 @@ class ServerConfig:
     prefetch_depth: int = 2
     prefetch_m: int = 8
     w_ctx: float = 0.6
+    eviction_refresh_interval: int = 8
     io_threads: int = 8
     allow_os_cache: bool = False
     mlx_cache_limit_mib: int = 256
@@ -215,7 +216,11 @@ class QnowEngine:
             "lrfu" if cfg.policy == "auto" else cfg.policy
         )
         self.eviction_rt = (
-            EvictionPredictorRuntime(eviction_path, num_layers=len(self.model.layers))
+            EvictionPredictorRuntime(
+                eviction_path,
+                num_layers=len(self.model.layers),
+                refresh_interval=cfg.eviction_refresh_interval,
+            )
             if effective_policy == "learned"
             else None
         )

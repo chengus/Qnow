@@ -238,12 +238,16 @@ class EvictionPredictorRuntime:
         *,
         num_layers: int = 40,
         ema_beta: float = 0.90,
+        refresh_interval: int = 8,
     ) -> None:
         import mlx.core as mx
 
         self.num_layers = int(num_layers)
         self.ema_beta = float(ema_beta)
+        self.refresh_interval = max(1, int(refresh_interval))
         self._ema: list[Any | None] = [None] * self.num_layers
+        # Start at refresh_interval so the first eviction on each layer evaluates immediately
+        self._calls_since_eval: list[int] = [self.refresh_interval] * self.num_layers
         self._layers: dict[int, tuple[Any, Any, Any, Any, Any, Any]] = {}
         self._compiled_probs = _make_compiled_eviction_fn()
 
@@ -263,6 +267,7 @@ class EvictionPredictorRuntime:
 
     def reset(self) -> None:
         self._ema = [None] * self.num_layers
+        self._calls_since_eval = [self.refresh_interval] * self.num_layers
 
     def update_ema(self, layer_idx: int, x: Any) -> None:
         """Lazily update layer `layer_idx`'s rolling `EMA(h_L)` with ZERO `mx.eval()` sync."""
@@ -276,10 +281,15 @@ class EvictionPredictorRuntime:
         )
 
     def predict_scores(self, layer_idx: int) -> np.ndarray | None:
-        """Evaluate compiled `EvictionReuseMLP(EMA(h_L))` ONLY when eviction actually occurs."""
+        """Evaluate compiled `EvictionReuseMLP(EMA(h_L))` at most every `refresh_interval` evictions."""
         ema = self._ema[layer_idx]
         if ema is None or layer_idx not in self._layers:
             return None
+        if self.refresh_interval > 1:
+            self._calls_since_eval[layer_idx] += 1
+            if self._calls_since_eval[layer_idx] < self.refresh_interval:
+                return None
+            self._calls_since_eval[layer_idx] = 0
         import mlx.core as mx
 
         fc1_w, fc1_b, ln_w, ln_b, fc2_w, fc2_b = self._layers[layer_idx]

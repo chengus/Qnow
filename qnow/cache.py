@@ -31,6 +31,8 @@ from typing import TYPE_CHECKING, Any, Callable, Iterator
 import mlx.core as mx
 import numpy as np
 
+from qnow.native import get_mlx_buffer_ptr, get_native
+
 if TYPE_CHECKING:
     from qnow.prefetcher import AsyncExpertPrefetcher
 
@@ -128,8 +130,26 @@ def _blobs_to_stacked_tensors(
     return stacked
 
 
+_LAYOUT_ATTR_MAP: dict[str, str] = {
+    "gate_proj.weight": "gate_w",
+    "gate_proj.scales": "gate_s",
+    "gate_proj.biases": "gate_b",
+    "up_proj.weight": "up_w",
+    "up_proj.scales": "up_s",
+    "up_proj.biases": "up_b",
+    "down_proj.weight": "down_w",
+    "down_proj.scales": "down_s",
+    "down_proj.biases": "down_b",
+}
+
+
 class LayerSlotBank:
-    """Pre-allocated contiguous MLX slot bank for one MoE layer (zero per-step `mx.stack` churn)."""
+    """Pre-allocated contiguous MLX slot bank for one MoE layer (zero per-step `mx.stack` churn).
+
+    Materializes all 9 unified-memory `MTLBuffer`s once at startup and caches their
+    raw 4 KB page-aligned pointers so `qnow._native` can `preadv()` experts directly
+    from NVMe SSD into GPU-visible slots with zero staging copies and zero scatter ops.
+    """
 
     def __init__(self, capacity: int, layout: list[dict[str, Any]]) -> None:
         self.capacity = int(capacity)
@@ -151,6 +171,46 @@ class LayerSlotBank:
         self.down_w = _alloc("down_proj.weight")
         self.down_s = _alloc("down_proj.scales")
         self.down_b = _alloc("down_proj.biases")
+
+        # Materialize all 9 Metal buffers once and extract raw unified-memory pointers
+        mx.eval(
+            self.gate_w, self.gate_s, self.gate_b,
+            self.up_w, self.up_s, self.up_b,
+            self.down_w, self.down_s, self.down_b,
+        )
+        self._mtl_base_ptrs: ctypes.Array | None = None
+        self._mtl_tensor_offsets: ctypes.Array | None = None
+        self._mtl_tensor_bytes: ctypes.Array | None = None
+        self._init_mtl_ptrs(layout)
+
+    def _init_mtl_ptrs(self, layout: list[dict[str, Any]]) -> None:
+        if get_native() is None:
+            return
+        # Verify layout is strictly contiguous from offset 0 so preadv() is 1:1 with disk
+        ordered = sorted(layout, key=lambda it: int(it["offset"]))
+        expected_off = 0
+        ptrs: list[int] = []
+        offs: list[int] = []
+        nbytes_list: list[int] = []
+        try:
+            for item in ordered:
+                off = int(item["offset"])
+                nb = int(item["nbytes"])
+                if off != expected_off:
+                    return
+                expected_off += nb
+                attr = _LAYOUT_ATTR_MAP.get(item["name"])
+                if attr is None:
+                    return
+                ptrs.append(get_mlx_buffer_ptr(getattr(self, attr)))
+                offs.append(off)
+                nbytes_list.append(nb)
+        except Exception:
+            return
+        n = len(ptrs)
+        self._mtl_base_ptrs = (ctypes.c_uint64 * n)(*ptrs)
+        self._mtl_tensor_offsets = (ctypes.c_uint64 * n)(*offs)
+        self._mtl_tensor_bytes = (ctypes.c_uint64 * n)(*nbytes_list)
 
     @property
     def resident_count(self) -> int:
@@ -403,7 +463,9 @@ class LearnedEvictionPolicy(EvictionPolicy):
         self._resident = np.zeros(self._num_experts, dtype=np.bool_)
         self._scores = np.zeros(self._num_experts, dtype=np.float64)
         self._last_t = np.zeros(self._num_experts, dtype=np.int64)
+        self._pinned_mask = np.zeros(self._num_experts, dtype=np.uint8)
         self._p_ctx: np.ndarray | None = None
+        self._native = get_native()
 
     def set_context_scores(self, p_ctx: np.ndarray) -> None:
         """Update predicted reuse probabilities `(256,)` for the current token/step."""
@@ -428,6 +490,25 @@ class LearnedEvictionPolicy(EvictionPolicy):
             self._last_t[expert_id] = self._clock
 
     def select_victim(self, pinned: set[int]) -> int:
+        if self._native is not None:
+            pm = self._pinned_mask
+            pm.fill(0)
+            for eid in pinned:
+                if 0 <= eid < self._num_experts:
+                    pm[eid] = 1
+            v = self._native.select_victim_learned(
+                self._resident,
+                self._scores,
+                self._last_t,
+                self._p_ctx,
+                pm,
+                self._clock,
+                self.decay_lambda,
+                self.w_ctx,
+            )
+            if v < 0:
+                raise RuntimeError("All cached slots are pinned; cannot select an eviction victim.")
+            return v
         mask = self._resident.copy()
         for eid in pinned:
             if 0 <= eid < self._num_experts:
@@ -537,19 +618,31 @@ class ExpertStore:
                     pass
             self._fds[layer_key] = fd
 
+        self._io_threads = max(1, int(io_threads))
+        self._native = get_native()
+        self._native_pool: int = (
+            self._native.pool_create(self._io_threads) if self._native is not None else 0
+        )
+
         self._pread = _load_libc_pread()
         self._staging_slots = max(8, int(staging_slots))
-        # 4 KB page-aligned anonymous mmap staging buffer (optimal for macOS F_NOCACHE DMA)
-        self._staging_mm = mmap.mmap(-1, self._staging_slots * self.expert_bytes)
-        self._staging = np.frombuffer(self._staging_mm, dtype=np.uint8).reshape(
-            self._staging_slots, self.expert_bytes
-        )
-        self._staging_base_ptr = int(self._staging.ctypes.data)
-
-        self._io_threads = max(1, int(io_threads))
-        self._pool: ThreadPoolExecutor | None = (
-            ThreadPoolExecutor(max_workers=self._io_threads) if self._io_threads > 1 else None
-        )
+        # Only allocate the fallback mmap staging buffer if native zero-copy preadv is unavailable
+        if self._native is None:
+            self._staging_mm: mmap.mmap | None = mmap.mmap(
+                -1, self._staging_slots * self.expert_bytes
+            )
+            self._staging: np.ndarray | None = np.frombuffer(
+                self._staging_mm, dtype=np.uint8
+            ).reshape(self._staging_slots, self.expert_bytes)
+            self._staging_base_ptr = int(self._staging.ctypes.data)
+            self._pool: ThreadPoolExecutor | None = (
+                ThreadPoolExecutor(max_workers=self._io_threads) if self._io_threads > 1 else None
+            )
+        else:
+            self._staging_mm = None
+            self._staging = None
+            self._staging_base_ptr = 0
+            self._pool = None
 
     @property
     def layer_keys(self) -> list[str]:
@@ -624,6 +717,9 @@ class ExpertStore:
         return {eid: fut.result() for eid, fut in futures.items()}
 
     def close(self) -> None:
+        if getattr(self, "_native", None) is not None and getattr(self, "_native_pool", 0):
+            self._native.pool_destroy(self._native_pool)
+            self._native_pool = 0
         if self._pool is not None:
             self._pool.shutdown(wait=False)
             self._pool = None
@@ -909,8 +1005,50 @@ class ExpertSlotBank:
     ) -> None:
         prefetched_ids = [eid for eid in misses if eid in prefetched] if prefetched else []
         demand_ids = [eid for eid in misses if eid not in prefetched] if prefetched_ids else misses
+        bank = self._banks[layer_key]
+        native = self.store._native
 
-        # Fast path: single prefetched miss with 0 demand misses -> direct zero-copy transfer!
+        # Option 2 Zero-Copy Native Path: preadv() directly into the 9 MTLBuffer slots
+        # (0 staging buffer, 0 mx.array copy, 0 LayerSlotBank.scatter_batch Metal ops!)
+        if native is not None and bank._mtl_base_ptrs is not None:
+            if demand_ids:
+                demand_slots = [self._alloc_slot_for(layer_key, eid, pinned) for eid in demand_ids]
+                t0 = time.perf_counter()
+                native.preadv_batch(
+                    self.store._native_pool,
+                    self.store._fds[layer_key],
+                    bank._mtl_base_ptrs,
+                    bank._mtl_tensor_bytes,
+                    self.store.expert_bytes,
+                    demand_ids,
+                    demand_slots,
+                )
+                self.stats.pread_seconds += time.perf_counter() - t0
+                self.stats.pread_calls += len(demand_ids)
+                self.stats.bytes_read += len(demand_ids) * self.store.expert_bytes
+
+            if prefetched_ids and prefetcher is not None:
+                pref_slots = [self._alloc_slot_for(layer_key, eid, pinned) for eid in prefetched_ids]
+                t0 = time.perf_counter()
+                sids: list[int] = []
+                try:
+                    for eid, slot_idx in zip(prefetched_ids, pref_slots, strict=True):
+                        sid = prefetched[eid].result()
+                        sids.append(sid)
+                        view = prefetcher.get_slot_view(sid)
+                        native.copy_blob_to_slot(
+                            int(view.ctypes.data),
+                            bank._mtl_base_ptrs,
+                            bank._mtl_tensor_offsets,
+                            bank._mtl_tensor_bytes,
+                            slot_idx,
+                        )
+                finally:
+                    prefetcher.release_slots(sids)
+                prefetcher.record_inserted(len(prefetched_ids), time.perf_counter() - t0)
+            return
+
+        # Fallback Python/MLX staging + scatter path
         if not demand_ids and len(prefetched_ids) == 1 and prefetcher is not None:
             t0 = time.perf_counter()
             sid = prefetched[prefetched_ids[0]].result()
