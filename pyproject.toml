@@ -8,6 +8,7 @@ dependencies = [
     "huggingface-hub>=2.6.0",
     "mlx>=0.32.5",
     "mlx-lm>=0.32.2",
+    "nanobind>=3.1.0",
     "safetensors>=0.8.0",
     "tiktoken>=0.14.0",
 ]

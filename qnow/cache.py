@@ -905,6 +905,7 @@ class ExpertSlotBank:
             for k in keys
         }
         self.stats = CacheStats()
+        self.graph_routes = None
         self.on_lookup: Callable[[str, list[int], dict[int, Future[bytes]], list[int]], None] | None = None
         self.on_layer_complete: Callable[[str, list[int], int], None] | None = None
 

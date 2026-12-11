@@ -18,6 +18,7 @@ from dataclasses import dataclass
 import gc
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import queue
 import re
@@ -143,6 +144,11 @@ class ServerConfig:
     mlx_cache_limit_mib: int = 256
     host: str = "127.0.0.1"
     port: int = 8080
+    graph_route: bool | None = None
+
+    def __post_init__(self) -> None:
+        if self.graph_route is None:
+            self.graph_route = os.getenv("QNOW_GRAPH_ROUTE", "1") == "1"
 
 
 class QnowEngine:
@@ -248,6 +254,18 @@ class QnowEngine:
             w_ctx=cfg.w_ctx,
             layer_keys=layer_keys,
         )
+
+        self.graph_route = bool(
+            cfg.graph_route and not cfg.use_prefetch and self.eviction_rt is not None
+            and self.store._native is not None and self.store.num_experts_per_layer == 256
+        )
+        if self.graph_route:
+            from qnow.graph_route import load_extension
+            try:
+                load_extension()
+            except (ImportError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+                print(f"[Qnow] Graph routing unavailable, using Python routing ({exc})", file=sys.stderr)
+                self.graph_route = False
 
         # Optional Goal #1 async prefetcher
         self.prefetcher = None
@@ -510,6 +528,15 @@ class QnowEngine:
             if live is not None:
                 live.start_phase("Decode", t_dec0)
 
+            routes = None
+            if self.graph_route and live is None:
+                from qnow.graph_route import GraphRoutes
+                width = self.cfg.draft_k + 1 if use_mtp_here else 1
+                top_k = self.model.args.text.num_experts_per_tok
+                routes = GraphRoutes(self.slot_bank, self.eviction_rt, top_k * width)
+                if not routes.states:
+                    routes = None
+                self.slot_bank.graph_routes = routes
             try:
                 if first_tok in self.eos_ids:
                     finish_reason = "stop"
@@ -553,6 +580,8 @@ class QnowEngine:
                         rollback_rec.end()
                         pred_arr = mx.argmax(v_logits[0], axis=-1)
                         mx.eval(pred_arr, v_h)
+                        if routes is not None:
+                            routes.check()
                         target_preds = [int(t) for t in pred_arr.tolist()]
 
                         n_draft_acc = 0
@@ -619,6 +648,8 @@ class QnowEngine:
                         logits = self.model(mx.array([[cur_tok]], dtype=mx.int32), cache=target_cache)
                         nxt_arr = sampler(logits[:, -1, :])
                         mx.eval(nxt_arr)
+                        if routes is not None:
+                            routes.check()
                         nxt = int(nxt_arr.item())
                         if nxt in self.eos_ids:
                             finish_reason = "stop"
@@ -626,6 +657,12 @@ class QnowEngine:
                         yield _emit_token(nxt)
                         cur_tok = nxt
             finally:
+                if routes is not None:
+                    self.slot_bank.graph_routes = None
+                    # Also drain any partial graph on cancellation or exceptions.
+                    mx.synchronize(mx.cpu)
+                    mx.synchronize(mx.gpu)
+                    routes.finish()
                 t_decode = time.perf_counter() - t_dec0
                 c_stats = self.slot_bank.stats.summary()
                 if self.prefetcher is not None:

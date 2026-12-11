@@ -63,6 +63,32 @@ uv run qnow run "Explain how mixture-of-experts routing works." --ram-budget 8G 
 
 Each `layer` record includes the expert IDs routed for each input position, the batch's hit/prefetch/miss lists (`layers[0].last_lookup`), slot occupancy, and cumulative phase statistics. Use `forward_id` to join layer and output-token records to the `forward` record with the input IDs and zero-based starting position. MTP verification can emit several tokens from one forward pass, and the trace also includes draft and replay passes. The file contains token IDs and generated text.
 
+### MLX graph routing (on by default)
+
+Run the greedy comparison first. Each mode gets a fresh engine. The script checks
+every generated token ID and reports decode throughput. Use `--budget 6` or
+`--budget 10` to change the GiB budget, or `--no-mtp` for single-token decode.
+
+```bash
+uv run python -m scripts.bench_graph_route --budget 8 --tokens 128
+uv run qnow run "Explain MoE routing." --ram-budget 8G --no-graph-route
+```
+
+Graph routing defaults to on for `run`, `ask`, `gen` and `serve`. Use
+`--no-graph-route` to disable it or `--graph-route` to enable it explicitly.
+Both flags override `QNOW_GRAPH_ROUTE` (`0` disables it, `1` enables it).
+The first build uses Apple Clang, nanobind and the installed MLX headers.
+Qnow falls back to Python routing if the extension cannot load or if the
+native slot bank or learned eviction is unavailable.
+
+For eligible target layers, MLX schedules a CPU operation after GPU routing.
+It resolves slots and fills misses before the GPU gathers weights. This removes
+the Python router readback while retaining the cross-device dependency.
+Prefill, drafting, TUI, trace recording, prefetch and layers with fewer slots
+than the maximum routed IDs per batch use the original path. For MTP k=3
+the threshold is 32 slots. Run `uv run python tests/test_route.py` to test
+native slot selection and reads without Metal.
+
 ### 3. Start the OpenAI-Compatible Local Server (`/v1`)
 
 Balanced multitasking (`6G`, `9.37 tok/s` sustained):
@@ -105,6 +131,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 | `--eviction-refresh-interval` | `8` | Re-evaluates the learned eviction EMA head every 8 evictions per layer |
 | `--w-ctx` | `0.6` | Context reuse weight for learned eviction (`0.4` LRFU + `0.6` EMA head) |
 | Non-uniform quotas | enabled | Phase 2 per-layer slot allocation (disable with `--no-non-uniform`) |
+| `--graph-route` / `--no-graph-route` | on | Schedule eligible target-layer lookups and reads on the MLX CPU stream |
 | Live MTP (`--draft-k`) | `3` | Drafts 3 tokens and verifies 4 in one pass with zero-rerun DeltaNet rollback (disable with `--no-mtp`) |
 | `--prefetch` | off | Goal #1 async vertical prefetch (recommended only with `--no-mtp`; `--prefetch-depth 2`, `--prefetch-m 8`) |
 | `--io-threads` | `8` | Persistent C++ `preadv()` worker threads (`qnow/_native.dylib`, auto-built on first import) |

@@ -115,7 +115,7 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             cur_job_ = &job;
             next_idx_.store(0, std::memory_order_relaxed);
-            done_count_.store(0, std::memory_order_relaxed);
+            workers_left_ = num_workers_;
             first_err_.store(0, std::memory_order_relaxed);
             ++epoch_;
         }
@@ -124,13 +124,10 @@ public:
         // Calling thread executes items too (zero wasted thread!)
         process_items(job);
 
-        // Wait for all items in this batch to finish
-        if (done_count_.load(std::memory_order_acquire) < job.count) {
-            std::unique_lock<std::mutex> lk(done_mu_);
-            done_cv_.wait(lk, [&]() {
-                return done_count_.load(std::memory_order_acquire) >= job.count;
-            });
-        }
+        // Every worker must leave process_items before the stack job expires
+        // or the next batch resets next_idx_, even if it claimed no items.
+        std::unique_lock<std::mutex> lk(mu_);
+        done_cv_.wait(lk, [&]() { return workers_left_ == 0; });
         return first_err_.load(std::memory_order_relaxed);
     }
 
@@ -143,11 +140,6 @@ private:
             if (rc != 0) {
                 int expected = 0;
                 first_err_.compare_exchange_strong(expected, rc, std::memory_order_relaxed);
-            }
-            int finished = done_count_.fetch_add(1, std::memory_order_acq_rel) + 1;
-            if (finished >= job.count) {
-                std::lock_guard<std::mutex> lk(done_mu_);
-                done_cv_.notify_one();
             }
         }
     }
@@ -165,6 +157,8 @@ private:
             }
             if (job != nullptr) {
                 process_items(*job);
+                std::lock_guard<std::mutex> lk(mu_);
+                if (--workers_left_ == 0) done_cv_.notify_one();
             }
         }
     }
@@ -178,9 +172,8 @@ private:
     const PreadvJob* cur_job_ = nullptr;
 
     std::atomic<int> next_idx_{0};
-    std::atomic<int> done_count_{0};
+    int workers_left_ = 0;
     std::atomic<int> first_err_{0};
-    std::mutex done_mu_;
     std::condition_variable done_cv_;
 };
 

@@ -121,6 +121,13 @@ class PagedSwitchGLU(nn.Module):
             ev_rt = self.eviction_runtime
             on_evict = lambda: ev_rt.predict_scores(l_idx)
 
+        routes = self.slot_bank.graph_routes
+        if routes is not None and self.layer_key in routes.states:
+            bank = self.slot_bank.get_bank(self.layer_key)
+            slots = routes.resolve(self.layer_key, indices)
+            # Keep the gather lazy. MLX orders it after the CPU slot write.
+            return self._gather_glu(mx.expand_dims(x, (-2, -3)), bank, slots).squeeze(-2)
+
         # Co-evaluate L+d predictions with the router before resolving current misses.
         prefetcher = self.prefetcher
         pred_graph = None

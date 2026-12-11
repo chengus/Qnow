@@ -292,10 +292,16 @@ class EvictionPredictorRuntime:
             self._calls_since_eval[layer_idx] = 0
         import mlx.core as mx
 
-        fc1_w, fc1_b, ln_w, ln_b, fc2_w, fc2_b = self._layers[layer_idx]
-        probs = self._compiled_probs(ema, fc1_w, fc1_b, ln_w, ln_b, fc2_w, fc2_b)
+        probs = self.score_graph(layer_idx)
         mx.eval(probs, ema)
         return np.asarray(probs, dtype=np.float32)
+
+    def score_graph(self, layer_idx: int) -> Any | None:
+        """Build a lazy context prediction without advancing the eviction counter."""
+        ema = self._ema[layer_idx]
+        if ema is None or layer_idx not in self._layers:
+            return None
+        return self._compiled_probs(ema, *self._layers[layer_idx])
 
     def update_and_predict(self, layer_idx: int, x: Any) -> np.ndarray | None:
         self.update_ema(layer_idx, x)

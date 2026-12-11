@@ -66,6 +66,10 @@ def _add_engine_args(sp: argparse.ArgumentParser) -> None:
         help="Expert cache eviction policy (default: auto -> learned if weights exist)",
     )
     sp.add_argument("--no-non-uniform", action="store_true", help="Disable Phase 2 non-uniform per-layer quotas")
+    sp.add_argument(
+        "--graph-route", action=argparse.BooleanOptionalAction,
+        help="Use MLX CPU-stream routing for eligible layers (default on, overrides QNOW_GRAPH_ROUTE)",
+    )
     sp.add_argument("--no-mtp", action="store_true", help="Disable Live MTP speculative decoding")
     sp.add_argument("--draft-k", type=int, default=3, help="MTP draft length k* (default: 3)")
     sp.add_argument(
@@ -98,6 +102,7 @@ def _config_from_args(args: argparse.Namespace) -> ServerConfig:
         policy=args.policy,
         use_non_uniform=not args.no_non_uniform,
         use_mtp=not args.no_mtp,
+        graph_route=args.graph_route,
         draft_k=args.draft_k,
         use_prefetch=args.prefetch,
         prefetch_depth=args.prefetch_depth,
