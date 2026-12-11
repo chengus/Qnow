@@ -96,6 +96,23 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 
 ---
 
+## Default Configuration
+
+| Flag / Setting | Default | Description |
+| :--- | :--- | :--- |
+| `--ram-budget` | `6G` | Target resident RAM cap (`6G` multitasking, `8G` daily driver, `10G` peak 16 GB speed) |
+| `--policy` | `auto` (`learned`) | Uses Phase 3 Goal #2 `EMA(h_L)` + LRFU eviction when `eviction_head.npz` is present |
+| `--eviction-refresh-interval` | `8` | Re-evaluates the learned eviction EMA head every 8 evictions per layer |
+| `--w-ctx` | `0.6` | Context reuse weight for learned eviction (`0.4` LRFU + `0.6` EMA head) |
+| Non-uniform quotas | enabled | Phase 2 per-layer slot allocation (disable with `--no-non-uniform`) |
+| Live MTP (`--draft-k`) | `3` | Drafts 3 tokens and verifies 4 in one pass with zero-rerun DeltaNet rollback (disable with `--no-mtp`) |
+| `--prefetch` | off | Goal #1 async vertical prefetch (recommended only with `--no-mtp`; `--prefetch-depth 2`, `--prefetch-m 8`) |
+| `--io-threads` | `8` | Persistent C++ `preadv()` worker threads (`qnow/_native.dylib`, auto-built on first import) |
+| `--allow-os-cache` | off (`F_NOCACHE=1`) | Bypasses macOS page cache on expert `.bin` files to prevent double-buffering |
+| `--mlx-cache-limit` | `256` (MiB) | Caps MLX's allocator cache to keep peak memory flat |
+
+---
+
 ## Architecture Highlights
 - Lazy Resident Backbone (`qnow/loader.py`): Loads only the `2.82 GiB` text backbone (skipping vision and 18.1 GiB routed experts), pages the `10.73 GiB` PLE n-gram table directly from `.safetensors` via `os.pread()`, and fuses all 81 `GatedResidual` hyper-connection blocks via `@mx.compile`.
 - C++ Zero-Copy `preadv` Slot Bank + `mx.gather_qmm` (`qnow/csrc/qnow_native.cpp`, `qnow/native.py`, `qnow/cache.py`, `qnow/moe_block.py`): Persistent C++ thread pool issues `preadv()` directly into MLX's 9 unified-memory 4 KB page-aligned `MTLBuffer` slot banks (zero staging buffer RAM, zero `mx.array` copies, zero `scatter_batch` Metal kernels), paired with C++ `qnow_select_victim_learned` (~0.3 us), `--eviction-refresh-interval 8` default, Phase 2 non-uniform per-layer quotas, and Phase 3 Goal #2 `EMA(h_L)` learned eviction (`5.71 MiB` fp16).
